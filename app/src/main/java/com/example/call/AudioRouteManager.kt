@@ -1,14 +1,23 @@
 package com.example.call
 
+import android.app.NotificationManager
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.Ringtone
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,9 +50,15 @@ data class AudioRouteState(
  */
 class AudioRouteManager(context: Context) {
 
-    private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isMonitoring = false
+
+    private val ringerLock = Any()
+    private var incomingRingtonePlayer: MediaPlayer? = null
+    private var incomingRingtoneFallback: Ringtone? = null
+    private var isIncomingRinging = false
 
     private val _state = MutableStateFlow(AudioRouteState())
     val state: StateFlow<AudioRouteState> = _state.asStateFlow()
@@ -104,7 +119,180 @@ class AudioRouteManager(context: Context) {
         }
     }
 
+    /**
+     * Plays the system default incoming call ringtone and/or vibration strictly matching
+     * the Android device's current ringer mode:
+     * - RINGER_MODE_NORMAL: Loops default call ringtone (+ vibrates if system "Vibrate for calls" is enabled)
+     * - RINGER_MODE_VIBRATE: Vibrates only (no sound)
+     * - RINGER_MODE_SILENT / Total Silence DND: Completely silent, no vibration
+     */
+    fun startIncomingRinging() {
+        synchronized(ringerLock) {
+            stopIncomingRingingLocked()
+            val notifManager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (notifManager?.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE) {
+                return
+            }
+
+            val ringerMode = try {
+                audioManager.ringerMode
+            } catch (_: Exception) {
+                AudioManager.RINGER_MODE_NORMAL
+            }
+
+            when (ringerMode) {
+                AudioManager.RINGER_MODE_SILENT -> {
+                    // Respect system Silent mode strictly: no sound, no vibration.
+                    return
+                }
+                AudioManager.RINGER_MODE_VIBRATE -> {
+                    isIncomingRinging = true
+                    startIncomingVibrationLocked()
+                }
+                AudioManager.RINGER_MODE_NORMAL -> {
+                    isIncomingRinging = true
+                    startIncomingRingtoneAudioLocked()
+                    if (shouldVibrateInNormalRingerMode()) {
+                        startIncomingVibrationLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopIncomingRinging() {
+        synchronized(ringerLock) {
+            stopIncomingRingingLocked()
+        }
+    }
+
+    private fun stopIncomingRingingLocked() {
+        isIncomingRinging = false
+        try {
+            incomingRingtonePlayer?.apply {
+                if (isPlaying) stop()
+                reset()
+                release()
+            }
+        } catch (_: Exception) {
+        }
+        incomingRingtonePlayer = null
+
+        try {
+            incomingRingtoneFallback?.stop()
+        } catch (_: Exception) {
+        }
+        incomingRingtoneFallback = null
+
+        try {
+            getSystemVibrator()?.cancel()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startIncomingRingtoneAudioLocked() {
+        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            ?: return
+
+        val ringAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        // Prefer MediaPlayer on USAGE_NOTIFICATION_RINGTONE for reliable looping across all OEMs
+        val startedMediaPlayer = try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(ringAttrs)
+                setDataSource(appContext, ringtoneUri)
+                isLooping = true
+                prepare()
+                start()
+            }
+            incomingRingtonePlayer = mp
+            true
+        } catch (_: Exception) {
+            false
+        }
+
+        if (!startedMediaPlayer) {
+            try {
+                val ringtone = RingtoneManager.getRingtone(appContext, ringtoneUri)
+                if (ringtone != null) {
+                    ringtone.audioAttributes = ringAttrs
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        ringtone.isLooping = true
+                    }
+                    ringtone.play()
+                    incomingRingtoneFallback = ringtone
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun shouldVibrateInNormalRingerMode(): Boolean {
+        return try {
+            val sysSetting = Settings.System.getInt(appContext.contentResolver, "vibrate_when_ringing", -1)
+            if (sysSetting != -1) {
+                sysSetting != 0
+            } else {
+                val ringIntensity = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Settings.System.getInt(appContext.contentResolver, "ring_vibration_intensity", 1)
+                } else {
+                    1
+                }
+                ringIntensity > 0
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun startIncomingVibrationLocked() {
+        val vibrator = getSystemVibrator() ?: return
+        if (!vibrator.hasVibrator()) return
+        val pattern = longArrayOf(0L, 700L, 500L)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val effect = VibrationEffect.createWaveform(pattern, 0)
+                val attrs = VibrationAttributes.Builder()
+                    .setUsage(VibrationAttributes.USAGE_RINGTONE)
+                    .build()
+                vibrator.vibrate(effect, attrs)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = VibrationEffect.createWaveform(pattern, 0)
+                @Suppress("DEPRECATION")
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(effect, audioAttrs)
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(pattern, 0)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getSystemVibrator(): Vibrator? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun startForCall(defaultToSpeaker: Boolean) {
+        stopIncomingRinging()
         preferSpeakerForCurrentCall = defaultToSpeaker
         lastSelectedEndpointId = null
         requestVoiceAudioFocus()
@@ -175,6 +363,7 @@ class AudioRouteManager(context: Context) {
     }
 
     fun stopAfterCall() {
+        stopIncomingRinging()
         if (isMonitoring) {
             isMonitoring = false
             try {

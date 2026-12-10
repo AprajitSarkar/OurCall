@@ -144,6 +144,8 @@ data class ActiveCallUiState(
     val telemetry: VideoTelemetry = VideoTelemetry(),
     val peerTelemetry: PeerTelemetry = PeerTelemetry(),
     val audioRoute: AudioRouteState = AudioRouteState(),
+    val callAudioVolume: Float = 1.0f,
+    val screenShareAudioVolume: Float = 1.0f,
     val isServerlessQrSession: Boolean = false,
     val generatedOfferCode: String? = null,
     val generatedAnswerCode: String? = null,
@@ -333,6 +335,7 @@ class CallSessionCoordinator(
                     screenShareFps = settings.screenShareFps,
                     audioRoute = audioRouteManager.state.value
                 )
+                audioRouteManager.startIncomingRinging()
                 CallNotificationManager.showIncomingNotification(context, offer.callerUsername, offer.callType)
             }
         }
@@ -710,6 +713,7 @@ class CallSessionCoordinator(
     fun acceptIncomingLanCall() {
         val offer = pendingIncomingOffer ?: return
         pendingIncomingOffer = null
+        audioRouteManager.stopIncomingRinging()
         CallNotificationManager.cancelIncomingNotification(context)
 
         scope.launch {
@@ -753,6 +757,7 @@ class CallSessionCoordinator(
     fun declineIncomingCall() {
         val offer = pendingIncomingOffer
         pendingIncomingOffer = null
+        audioRouteManager.stopIncomingRinging()
         CallNotificationManager.cancelIncomingNotification(context)
         if (offer != null) {
             localSignaling.sendCallEnd(
@@ -954,6 +959,18 @@ class CallSessionCoordinator(
         audioRouteManager.selectEndpoint(endpointId)
         _callState.update { it.copy(audioRoute = audioRouteManager.state.value) }
         syncOngoingNotification()
+    }
+
+    fun setCallAudioVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1.5f)
+        webRtcEngine.setRemoteCallAudioVolume(clamped)
+        _callState.update { it.copy(callAudioVolume = clamped) }
+    }
+
+    fun setScreenShareAudioVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1.5f)
+        webRtcEngine.setScreenShareAudioVolume(clamped)
+        _callState.update { it.copy(screenShareAudioVolume = clamped) }
     }
 
     fun toggleVideo() {
@@ -1497,6 +1514,7 @@ class CallSessionCoordinator(
             repository.clearActiveCallRecovery()
         }
 
+        audioRouteManager.stopIncomingRinging()
         CallNotificationManager.cancelIncomingNotification(context)
         CallForegroundService.stop(context)
 

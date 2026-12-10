@@ -39,8 +39,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.BluetoothAudio
@@ -55,16 +57,21 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneInTalk
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -154,6 +161,8 @@ fun ActiveCallScreen(
     onToggleVideo: () -> Unit,
     onSwitchCamera: () -> Unit,
     onSelectAudioEndpoint: (Int) -> Unit,
+    onCallAudioVolumeChange: (Float) -> Unit,
+    onScreenShareAudioVolumeChange: (Float) -> Unit,
     onRequestScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
     onUpdateCameraQuality: (ResolutionOption, FpsOption) -> Unit,
@@ -284,6 +293,9 @@ fun ActiveCallScreen(
     }
 
     if (showAudioSheet) {
+        val isAnyScreenSharing = callState.isLocalScreenSharing ||
+            callState.peerTelemetry.isScreenSharing ||
+            callState.hasRemoteScreenVideo
         ModalBottomSheet(
             onDismissRequest = { showAudioSheet = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainer
@@ -291,33 +303,111 @@ fun ActiveCallScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(bottom = 20.dp)
+                    .padding(bottom = 24.dp)
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Audio Devices", style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        "Switch between speaker, earpiece, wired headsets, and Bluetooth.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text("Audio Output & Mixer", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "Switch audio device and control each audio source independently.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = { showAudioSheet = false },
+                        modifier = Modifier.testTag("audio_sheet_done_button")
+                    ) {
+                        Text("Done")
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 callState.audioRoute.availableEndpoints.forEachIndexed { idx, endpoint ->
                     AudioEndpointRow(
                         endpoint = endpoint,
                         isSelected = endpoint.id == callState.audioRoute.activeEndpoint?.id,
                         onClick = {
                             onSelectAudioEndpoint(endpoint.id)
-                            showAudioSheet = false
                             hudInteractionTick++
                         }
                     )
                     if (idx < callState.audioRoute.availableEndpoints.lastIndex) {
                         HairlineDivider(startIndent = 60.dp)
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HairlineDivider()
+                Spacer(Modifier.height(14.dp))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = if (isAnyScreenSharing) "Active Audio Sources" else "Call Volume",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    val callSourceTitle = if (callState.callType == CallType.VIDEO) {
+                        "Video Call Audio"
+                    } else {
+                        "Voice Call Audio"
+                    }
+                    val peerSubtitle = if (callState.peerUsername.isNotBlank()) {
+                        "@${callState.peerUsername}'s voice volume"
+                    } else {
+                        "Other user's voice volume"
+                    }
+                    AudioSourceVolumeCard(
+                        title = callSourceTitle,
+                        subtitle = peerSubtitle,
+                        icon = if (callState.callType == CallType.VIDEO) Icons.Filled.Videocam else Icons.Filled.PhoneInTalk,
+                        volume = callState.callAudioVolume,
+                        onVolumeChange = {
+                            onCallAudioVolumeChange(it)
+                            hudInteractionTick++
+                        },
+                        sliderTestTag = "call_audio_volume_slider"
+                    )
+
+                    if (isAnyScreenSharing) {
+                        val screenSubtitle = when {
+                            callState.isLocalScreenSharing &&
+                                (callState.peerTelemetry.isScreenSharing || callState.hasRemoteScreenVideo) ->
+                                "Shared screen playback & outgoing audio"
+                            callState.isLocalScreenSharing ->
+                                "Outgoing shared device audio level"
+                            callState.peerUsername.isNotBlank() ->
+                                "@${callState.peerUsername}'s shared screen audio"
+                            else ->
+                                "Shared screen audio level"
+                        }
+                        AudioSourceVolumeCard(
+                            title = "Screen Share Audio",
+                            subtitle = screenSubtitle,
+                            icon = Icons.Filled.ScreenShare,
+                            volume = callState.screenShareAudioVolume,
+                            onVolumeChange = {
+                                onScreenShareAudioVolumeChange(it)
+                                hudInteractionTick++
+                            },
+                            sliderTestTag = "screen_share_audio_volume_slider"
+                        )
                     }
                 }
             }
@@ -1198,6 +1288,117 @@ private fun AudioEndpointRow(endpoint: AudioEndpoint, isSelected: Boolean, onCli
         }
         if (isSelected) {
             Icon(Icons.Filled.Check, contentDescription = "Active device", tint = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+private fun AudioSourceVolumeCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    volume: Float,
+    onVolumeChange: (Float) -> Unit,
+    sliderTestTag: String
+) {
+    val percent = ((volume.coerceIn(0f, 1.5f) * 100f) + 0.5f).toInt()
+    val isMuted = percent == 0
+    val isBoosted = percent > 100
+    var lastNonZeroVolume by remember { mutableStateOf(1.0f) }
+    if (volume > 0.02f) {
+        lastNonZeroVolume = volume
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (isMuted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Surface(
+                    color = when {
+                        isMuted -> MaterialTheme.colorScheme.errorContainer
+                        isBoosted -> MaterialTheme.colorScheme.tertiaryContainer
+                        else -> MaterialTheme.colorScheme.primaryContainer
+                    },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = if (isMuted) "Muted" else "$percent%",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = when {
+                            isMuted -> MaterialTheme.colorScheme.onErrorContainer
+                            isBoosted -> MaterialTheme.colorScheme.onTertiaryContainer
+                            else -> MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(
+                    onClick = {
+                        if (isMuted) onVolumeChange(lastNonZeroVolume.coerceAtLeast(0.5f))
+                        else onVolumeChange(0f)
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("${sliderTestTag}_mute_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                        contentDescription = if (isMuted) "Unmute $title" else "Mute $title",
+                        tint = if (isMuted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                }
+                Slider(
+                    value = volume.coerceIn(0f, 1.5f),
+                    onValueChange = onVolumeChange,
+                    valueRange = 0f..1.5f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.primary,
+                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(sliderTestTag)
+                )
+            }
         }
     }
 }

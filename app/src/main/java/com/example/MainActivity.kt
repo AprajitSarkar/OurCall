@@ -737,6 +737,8 @@ private fun OurCallRoot(
                 onToggleVideo = viewModel.callCoordinator::toggleVideo,
                 onSwitchCamera = viewModel.callCoordinator::switchCamera,
                 onSelectAudioEndpoint = viewModel.callCoordinator::selectAudioEndpoint,
+                onCallAudioVolumeChange = viewModel.callCoordinator::setCallAudioVolume,
+                onScreenShareAudioVolumeChange = viewModel.callCoordinator::setScreenShareAudioVolume,
                 onRequestScreenShare = { requestScreenShareConsent() },
                 onStopScreenShare = viewModel.callCoordinator::stopScreenShare,
                 onUpdateCameraQuality = viewModel.callCoordinator::updateCameraQuality,

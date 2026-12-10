@@ -139,6 +139,8 @@ class WebRtcCallEngine(private val context: Context) {
     private var currentCameraFps = FpsOption.FPS_60
     private var currentScreenResolution = ResolutionOption.P1080
     private var currentScreenFps = FpsOption.FPS_60
+    @Volatile
+    private var remoteCallAudioVolume: Float = 1.0f
     private var iceGatheringDeferred: CompletableDeferred<Unit>? = null
     private var statsPollingActive = false
 
@@ -261,6 +263,9 @@ class WebRtcCallEngine(private val context: Context) {
         currentCameraResolution = cameraResolution
         currentCameraFps = cameraFps
         currentAdaptiveBitrate = adaptiveBitrate
+        remoteCallAudioVolume = 1.0f
+        systemAudioMixer.setPlaybackVolume(1.0f)
+        systemAudioMixer.setCaptureVolume(1.0f)
 
         val rtcConfig = PeerConnection.RTCConfiguration(STUN_SERVERS).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -329,7 +334,7 @@ class WebRtcCallEngine(private val context: Context) {
                     try {
                         audioDeviceModule?.setSpeakerMute(false)
                         remoteAudioTrack?.setEnabled(true)
-                        remoteAudioTrack?.setVolume(1.5)
+                        remoteAudioTrack?.setVolume((remoteCallAudioVolume * 1.5).toDouble())
                     } catch (_: Exception) {}
                     startStatsPolling(token)
                 }
@@ -389,8 +394,8 @@ class WebRtcCallEngine(private val context: Context) {
             pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)?.let { attachDataChannel(it, token) }
 
             val audioDcInit = DataChannel.Init().apply {
-                ordered = false
-                maxRetransmits = 0
+                ordered = true
+                maxRetransmitTimeMs = 120
             }
             pc.createDataChannel(SCREEN_AUDIO_CHANNEL_LABEL, audioDcInit)?.let { attachScreenAudioChannel(it, token) }
         }
@@ -400,7 +405,7 @@ class WebRtcCallEngine(private val context: Context) {
     private fun bindRemoteAudioTrack(track: AudioTrack) {
         remoteAudioTrack = track
         track.setEnabled(true)
-        try { track.setVolume(1.5) } catch (_: Exception) {}
+        try { track.setVolume((remoteCallAudioVolume * 1.5).toDouble()) } catch (_: Exception) {}
         try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
     }
 
@@ -777,7 +782,7 @@ class WebRtcCallEngine(private val context: Context) {
         val dc = screenAudioChannel ?: return
         if (dc.state() != DataChannel.State.OPEN) return
         // Avoid queueing stale audio if network stalls
-        if (dc.bufferedAmount() > 32 * 1024L) return
+        if (dc.bufferedAmount() > 64 * 1024L) return
         try {
             dc.send(DataChannel.Buffer(ByteBuffer.wrap(packet), true))
         } catch (_: Exception) {}
@@ -905,6 +910,20 @@ class WebRtcCallEngine(private val context: Context) {
     fun setAudioMuted(muted: Boolean) {
         localAudioTrack?.setEnabled(!muted)
         try { audioDeviceModule?.setMicrophoneMute(muted) } catch (_: Exception) {}
+    }
+
+    fun setRemoteCallAudioVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1.5f)
+        remoteCallAudioVolume = clamped
+        try {
+            remoteAudioTrack?.setVolume((clamped * 1.5).toDouble())
+        } catch (_: Exception) {}
+    }
+
+    fun setScreenShareAudioVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1.5f)
+        systemAudioMixer.setPlaybackVolume(clamped)
+        systemAudioMixer.setCaptureVolume(clamped)
     }
 
     fun setVideoEnabled(enabled: Boolean) {
