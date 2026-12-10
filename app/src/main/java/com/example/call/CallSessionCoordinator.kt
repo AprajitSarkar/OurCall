@@ -218,6 +218,21 @@ class CallSessionCoordinator(
 
     private val incomingInCallBuffers = ConcurrentHashMap<String, IncomingInCallBuffer>()
     private val outgoingPendingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
+    private val pendingRemoteIceByCall = ConcurrentHashMap<String, MutableList<Triple<String, Int, String>>>()
+    @Volatile
+    private var remoteDescriptionReadyCallId: String? = null
+
+    private fun isReachableRoute(host: String?, port: Int): Boolean {
+        return !host.isNullOrBlank() && (port > 0 || host == LocalNetworkSignaling.RELAY_HOST)
+    }
+
+    private fun flushPendingRemoteIce(callId: String) {
+        remoteDescriptionReadyCallId = callId
+        val queued = pendingRemoteIceByCall.remove(callId) ?: return
+        queued.forEach { (mid, mLineIndex, candidate) ->
+            webRtcEngine.addRemoteIceCandidate(mid, mLineIndex, candidate)
+        }
+    }
 
     val eglBase: EglBase
         get() = webRtcEngine.eglBase
@@ -256,22 +271,27 @@ class CallSessionCoordinator(
                     }
                     scope.launch {
                         val settings = repository.settingsFlow.first()
+                        val lockedCamRes = cur.cameraResolution
+                        val lockedCamFps = cur.cameraFps
                         hasSyncedRecoveryOverDc = false
+                        remoteDescriptionReadyCallId = null
                         webRtcEngine.startSession(
                             isVideoCall = offer.callType == CallType.VIDEO,
-                            cameraResolution = settings.cameraResolution,
-                            cameraFps = settings.cameraFps,
+                            cameraResolution = lockedCamRes,
+                            cameraFps = lockedCamFps,
                             adaptiveBitrate = settings.adaptiveBitrateEnabled,
                             noiseSuppression = settings.noiseSuppressionEnabled,
                             isInitiator = false,
                             pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
                         )
+                        val isRelay = offer.callerHost == LocalNetworkSignaling.RELAY_HOST || offer.callerPort <= 0
                         val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
                             remoteOfferSdp = offer.offerSdp,
-                            waitForFullIce = false,
+                            waitForFullIce = isRelay,
                             isVideoCall = offer.callType == CallType.VIDEO
                         )
                         if (answerSdp != null) {
+                            flushPendingRemoteIce(offer.callId)
                             recomputeSafetyCodeWithDtls()
                             localSignaling.sendCallAnswer(
                                 host = offer.callerHost,
@@ -348,6 +368,7 @@ class CallSessionCoordinator(
                     _callState.update { it.copy(phase = CallPhase.CONNECTING) }
                     val ok = webRtcEngine.setRemoteAnswer(answerSdp)
                     if (ok) {
+                        flushPendingRemoteIce(callId)
                         recomputeSafetyCodeWithDtls()
                     } else {
                         AppDiagnosticsLogger.logError("Call", "DTLS fingerprint mismatch on remote answer", details = "callId=$callId")
@@ -358,12 +379,25 @@ class CallSessionCoordinator(
             }
         }
 
-        // Trickle ICE candidates over LAN
+        // Trickle ICE candidates over LAN or Internet Relay (buffered if remote SDP isn't set yet!)
         scope.launch {
             localSignaling.remoteIceCandidates.collect { (callAndMid, candidate, mLineIndex) ->
                 val parts = callAndMid.split("|", limit = 2)
-                if (parts.size == 2 && parts[0] == _callState.value.callId) {
-                    webRtcEngine.addRemoteIceCandidate(parts[1], mLineIndex, candidate)
+                if (parts.size == 2) {
+                    val iceCallId = parts[0]
+                    val sdpMid = parts[1]
+                    val curCallId = _callState.value.callId
+                    val pendingOfferId = pendingIncomingOffer?.callId
+                    if (iceCallId == curCallId && remoteDescriptionReadyCallId == iceCallId) {
+                        webRtcEngine.addRemoteIceCandidate(sdpMid, mLineIndex, candidate)
+                    } else if (iceCallId == curCallId || iceCallId == pendingOfferId) {
+                        val queue = pendingRemoteIceByCall.getOrPut(iceCallId) {
+                            java.util.Collections.synchronizedList(mutableListOf())
+                        }
+                        if (queue.size < 64) {
+                            queue.add(Triple(sdpMid, mLineIndex, candidate))
+                        }
+                    }
                 }
             }
         }
@@ -393,15 +427,15 @@ class CallSessionCoordinator(
             }
         }
 
-        // Local ICE candidates -> LAN (double-encrypted inside per-peer envelope)
+        // Local ICE candidates -> LAN or Internet Relay (double-encrypted inside per-peer envelope)
         scope.launch {
             webRtcEngine.localIceCandidates.collect { candidate ->
                 val host = activeRemoteHost
                 val port = activeRemotePort
                 val cur = _callState.value
-                if (!cur.isServerlessQrSession && !host.isNullOrBlank() && port > 0 && cur.callId.isNotBlank()) {
+                if (!cur.isServerlessQrSession && isReachableRoute(host, port) && cur.callId.isNotBlank()) {
                     localSignaling.sendIceCandidate(
-                        host = host,
+                        host = host!!,
                         port = port,
                         callId = cur.callId,
                         sdpMid = candidate.sdpMid ?: "0",
@@ -577,6 +611,8 @@ class CallSessionCoordinator(
                 audioRoute = audioRouteManager.state.value
             )
 
+            remoteDescriptionReadyCallId = null
+            pendingRemoteIceByCall.remove(callId)
             webRtcEngine.startSession(
                 isVideoCall = callType == CallType.VIDEO,
                 cameraResolution = settings.cameraResolution,
@@ -586,7 +622,10 @@ class CallSessionCoordinator(
                 isInitiator = true
             )
 
-            val offerSdp = webRtcEngine.createOffer(waitForFullIce = false, isVideoCall = callType == CallType.VIDEO)
+            val offerSdp = webRtcEngine.createOffer(
+                waitForFullIce = isRelayRoute || targetPort <= 0,
+                isVideoCall = callType == CallType.VIDEO
+            )
             if (offerSdp == null) {
                 _events.tryEmit("Unable to initialize encrypted WebRTC session")
                 finalizeCall(CallStatus.MISSED, notifyRemote = false)
@@ -616,7 +655,7 @@ class CallSessionCoordinator(
             val discovered = localSignaling.discoveredPeers.value[snapshot.peerDeviceId]
             val targetHost = discovered?.hostAddress ?: snapshot.hostAddress
             val targetPort = discovered?.port ?: snapshot.port
-            if (targetHost.isBlank() || targetPort <= 0) {
+            if (!isReachableRoute(targetHost, targetPort)) {
                 _events.tryEmit("Unable to reach @${snapshot.peerUsername} to rejoin call")
                 return@launch
             }
@@ -656,6 +695,7 @@ class CallSessionCoordinator(
                 reconnectSecondsRemaining = 30
             )
 
+            remoteDescriptionReadyCallId = null
             webRtcEngine.startSession(
                 isVideoCall = snapshot.callType == CallType.VIDEO,
                 cameraResolution = settings.cameraResolution,
@@ -664,7 +704,8 @@ class CallSessionCoordinator(
                 noiseSuppression = settings.noiseSuppressionEnabled,
                 isInitiator = true
             )
-            val offerSdp = webRtcEngine.createOffer(waitForFullIce = false, isVideoCall = snapshot.callType == CallType.VIDEO)
+            val isRelay = targetHost == LocalNetworkSignaling.RELAY_HOST || targetPort <= 0
+            val offerSdp = webRtcEngine.createOffer(waitForFullIce = isRelay, isVideoCall = snapshot.callType == CallType.VIDEO)
             if (offerSdp == null) {
                 AppDiagnosticsLogger.logError("Call", "Failed to create rejoin WebRTC offer")
                 finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
@@ -697,7 +738,7 @@ class CallSessionCoordinator(
             val friend = repository.friendsFlow.first().firstOrNull { it.friendDeviceId == snapshot.peerDeviceId }
             val peerPub = discovered?.publicKeyBase64?.takeIf { it.isNotBlank() }
                 ?: friend?.publicKeyBase64.orEmpty()
-            if (targetHost.isNotBlank() && targetPort > 0) {
+            if (isReachableRoute(targetHost, targetPort)) {
                 localSignaling.sendCallEnd(
                     host = targetHost,
                     port = targetPort,
@@ -719,6 +760,7 @@ class CallSessionCoordinator(
         scope.launch {
             val settings = repository.settingsFlow.first()
             hasSyncedRecoveryOverDc = false
+            remoteDescriptionReadyCallId = null
             audioRouteManager.startForCall(defaultToSpeaker = offer.callType == CallType.VIDEO)
 
             _callState.update { it.copy(phase = CallPhase.CONNECTING) }
@@ -731,9 +773,10 @@ class CallSessionCoordinator(
                 isInitiator = false,
                 pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
             )
+            val isRelayRoute = offer.callerHost == LocalNetworkSignaling.RELAY_HOST || offer.callerPort <= 0
             val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
                 remoteOfferSdp = offer.offerSdp,
-                waitForFullIce = false,
+                waitForFullIce = isRelayRoute,
                 isVideoCall = offer.callType == CallType.VIDEO
             )
             if (answerSdp == null) {
@@ -741,6 +784,7 @@ class CallSessionCoordinator(
                 finalizeCall(CallStatus.DECLINED, notifyRemote = true)
                 return@launch
             }
+            flushPendingRemoteIce(offer.callId)
             recomputeSafetyCodeWithDtls()
             localSignaling.sendCallAnswer(
                 host = offer.callerHost,
@@ -1438,7 +1482,7 @@ class CallSessionCoordinator(
         val discovered = localSignaling.discoveredPeers.value[cur.peerDeviceId]
         val host = discovered?.hostAddress ?: activeRemoteHost ?: return
         val port = discovered?.port ?: activeRemotePort
-        if (host.isBlank() || port <= 0) return
+        if (!isReachableRoute(host, port)) return
         activeRemoteHost = host
         activeRemotePort = port
 
@@ -1447,15 +1491,17 @@ class CallSessionCoordinator(
         if (cur.direction != CallDirection.OUTGOING && myId > cur.peerDeviceId) return
 
         val settings = repository.settingsFlow.first()
+        remoteDescriptionReadyCallId = null
         webRtcEngine.startSession(
             isVideoCall = cur.callType == CallType.VIDEO,
-            cameraResolution = settings.cameraResolution,
-            cameraFps = settings.cameraFps,
+            cameraResolution = cur.cameraResolution,
+            cameraFps = cur.cameraFps,
             adaptiveBitrate = settings.adaptiveBitrateEnabled,
             noiseSuppression = settings.noiseSuppressionEnabled,
             isInitiator = true
         )
-        val offerSdp = webRtcEngine.createOffer(waitForFullIce = false, isVideoCall = cur.callType == CallType.VIDEO)
+        val isRelay = host == LocalNetworkSignaling.RELAY_HOST || port <= 0
+        val offerSdp = webRtcEngine.createOffer(waitForFullIce = isRelay, isVideoCall = cur.callType == CallType.VIDEO)
             ?: return
         localSignaling.sendCallOffer(
             host = host,
@@ -1473,7 +1519,7 @@ class CallSessionCoordinator(
         val cur = _callState.value
         val host = activeRemoteHost ?: return
         val port = activeRemotePort
-        if (cur.isServerlessQrSession || cur.callId.isBlank() || cur.peerDeviceId.isBlank() || host.isBlank() || port <= 0) {
+        if (cur.isServerlessQrSession || cur.callId.isBlank() || cur.peerDeviceId.isBlank() || !isReachableRoute(host, port)) {
             return
         }
         scope.launch(Dispatchers.IO) {
@@ -1508,6 +1554,8 @@ class CallSessionCoordinator(
         outgoingTransferJob = null
         incomingInCallBuffers.clear()
         outgoingPendingFiles.clear()
+        pendingRemoteIceByCall.clear()
+        remoteDescriptionReadyCallId = null
         pendingIncomingOffer = null
 
         scope.launch(Dispatchers.IO) {
@@ -1521,9 +1569,9 @@ class CallSessionCoordinator(
         if (notifyRemote && !cur.isServerlessQrSession) {
             val host = activeRemoteHost
             val port = activeRemotePort
-            if (!host.isNullOrBlank() && port > 0 && cur.callId.isNotBlank()) {
+            if (isReachableRoute(host, port) && cur.callId.isNotBlank()) {
                 localSignaling.sendCallEnd(
-                    host = host,
+                    host = host!!,
                     port = port,
                     callId = cur.callId,
                     rejected = status == CallStatus.DECLINED,

@@ -34,6 +34,9 @@ import com.example.update.GitHubReleaseInfo
 import com.example.update.GitHubUpdateManager
 import com.example.update.UpdateUiState
 import android.content.Context
+import android.net.Uri
+import com.example.chat.AvatarStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +49,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class PeerVersionUpdateNotice(
@@ -174,6 +178,13 @@ class PulseCallViewModel(
                 refreshMyPairQrUri()
             }
         }
+        viewModelScope.launch {
+            repository.friendsFlow.collect { list ->
+                list.forEach { f ->
+                    AvatarStore.registerPeerUsername(f.friendDeviceId, f.username)
+                }
+            }
+        }
     }
 
     private fun refreshMyPairQrUri() {
@@ -280,8 +291,30 @@ class PulseCallViewModel(
 
     fun openChat(peerDeviceId: String) {
         localSignaling.activeOpenChatPeerId = peerDeviceId
+        localSignaling.pingPeerAndFlush(peerDeviceId)
         viewModelScope.launch {
             repository.markPeerMessagesRead(peerDeviceId)
+        }
+    }
+
+    fun updateMyProfileAvatar(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            val savedHash = withContext(Dispatchers.IO) {
+                AvatarStore.saveMyAvatarFromUri(context, uri)
+            }
+            if (!savedHash.isNullOrBlank()) {
+                localSignaling.broadcastMyAvatarToOnlinePeers()
+                _snackbarMessages.tryEmit("Profile photo updated — syncing to online friends")
+            } else {
+                _snackbarMessages.tryEmit("Could not read that photo. Please try another image.")
+            }
+        }
+    }
+
+    fun removeMyProfileAvatar(context: Context) {
+        viewModelScope.launch(Dispatchers.IO) {
+            AvatarStore.clearMyAvatar(context)
+            _snackbarMessages.tryEmit("Profile photo removed")
         }
     }
 
@@ -560,6 +593,21 @@ class PulseCallViewModel(
         updateManager.skipCurrentUpdate()
     }
 
+    fun startInAppUpdateDownload(release: GitHubReleaseInfo) {
+        updateManager.startInAppDownload(release)
+    }
+
+    fun cancelInAppUpdateDownload() {
+        updateManager.cancelInAppDownload()
+    }
+
+    fun openDownloadedUpdatesFolder(context: Context) {
+        val opened = updateManager.openDownloadsFolder(context)
+        if (!opened) {
+            _snackbarMessages.tryEmit("Saved in Downloads/OurCall")
+        }
+    }
+
     fun launchExternalGitHubUpdate(context: Context, release: GitHubReleaseInfo) {
         val opened = updateManager.openExternalReleaseUrl(context, release)
         if (!opened) {
@@ -572,19 +620,14 @@ class PulseCallViewModel(
         dismissedPeerVersions.update { it + "${notice.peerDeviceId}_${notice.peerVersionCode}" }
     }
 
-    fun acceptPeerVersionUpdate(context: Context) {
+    fun acceptPeerVersionUpdate() {
         val notice = peerNewerVersionPrompt.value ?: return
         dismissedPeerVersions.update { it + "${notice.peerDeviceId}_${notice.peerVersionCode}" }
-        val opened = updateManager.openPeerSuggestedRelease(
-            context = context,
+        updateManager.startPeerSuggestedInAppUpdate(
             peerRepoSlug = notice.peerGithubRepo,
-            fallbackLocalRepoSlug = settings.value.githubRepoSlug
+            fallbackLocalRepoSlug = settings.value.githubRepoSlug,
+            onError = { msg -> _snackbarMessages.tryEmit(msg) }
         )
-        if (!opened) {
-            _snackbarMessages.tryEmit(
-                "Link your GitHub repo in Settings to download OurCall v${notice.peerVersion}"
-            )
-        }
     }
 
     companion object {

@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -152,7 +153,7 @@ fun TopTransferProgressBar(
     val remaining = (transfer.totalBytes - transfer.transferredBytes).coerceAtLeast(0L)
 
     Surface(
-        color = Color(0xEE0B1117),
+        color = Color(0xF00B1117),
         shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp),
         modifier = modifier
             .fillMaxWidth()
@@ -161,61 +162,69 @@ fun TopTransferProgressBar(
             .testTag("top_transfer_progress_bar")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            // Full-width top-edge emerald progress bar across the absolute top of the screen
             LinearProgressIndicator(
                 progress = { animatedProgress },
                 color = OnlinePulseGreen,
-                trackColor = Color.White.copy(alpha = 0.14f),
+                trackColor = Color.White.copy(alpha = 0.16f),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
             )
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
             ) {
-                Text(
-                    text = "${if (transfer.isOutgoing) "Sending" else "Receiving"} ${transfer.fileName}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "$percent%",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = MonoFontFamily,
-                    color = OnlinePulseGreen
-                )
-            }
-            if (expanded) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "${ChatMediaStorage.formatBytes(transfer.transferredBytes)} / ${ChatMediaStorage.formatBytes(transfer.totalBytes)} (${ChatMediaStorage.formatBytes(remaining)} left)",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = MonoFontFamily,
-                            color = Color.White.copy(alpha = 0.82f)
-                        )
-                        Text(
-                            text = "Speed: ${ChatMediaStorage.formatBytes(transfer.speedBytesPerSec)}/s",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = MonoFontFamily,
-                            color = OnlinePulseGreen
-                        )
-                    }
-                    TextButton(onClick = onCancel) {
-                        Text("Cancel", color = CallCrimsonDark, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "${if (transfer.isOutgoing) "Sending" else "Receiving"} ${transfer.fileName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "$percent%",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = MonoFontFamily,
+                        color = OnlinePulseGreen
+                    )
+                }
+                if (expanded) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${ChatMediaStorage.formatBytes(transfer.transferredBytes)} / ${ChatMediaStorage.formatBytes(transfer.totalBytes)} (${ChatMediaStorage.formatBytes(remaining)} left)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = MonoFontFamily,
+                                color = Color.White.copy(alpha = 0.82f)
+                            )
+                            Text(
+                                text = "Speed: ${ChatMediaStorage.formatBytes(transfer.speedBytesPerSec)}/s",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = MonoFontFamily,
+                                color = OnlinePulseGreen
+                            )
+                        }
+                        TextButton(onClick = onCancel) {
+                            Text("Cancel", color = CallCrimsonDark, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }

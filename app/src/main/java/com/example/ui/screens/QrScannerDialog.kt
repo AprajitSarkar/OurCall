@@ -104,6 +104,7 @@ fun QrScannerDialog(
     var torchOn by remember { mutableStateOf(false) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -122,6 +123,10 @@ fun QrScannerDialog(
         onDispose {
             try {
                 cameraRef?.cameraControl?.enableTorch(false)
+            } catch (_: Exception) {
+            }
+            try {
+                cameraProviderRef?.unbindAll()
             } catch (_: Exception) {
             }
             analyzerExecutor.shutdown()
@@ -172,6 +177,14 @@ fun QrScannerDialog(
                         providerFuture.addListener({
                             try {
                                 val provider = providerFuture.get()
+                                cameraProviderRef = provider
+                                val selector = when {
+                                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false) ->
+                                        CameraSelector.DEFAULT_BACK_CAMERA
+                                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) ->
+                                        CameraSelector.DEFAULT_FRONT_CAMERA
+                                    else -> CameraSelector.DEFAULT_BACK_CAMERA
+                                }
                                 val preview = Preview.Builder().build().also {
                                     it.surfaceProvider = previewView.surfaceProvider
                                 }
@@ -218,7 +231,7 @@ fun QrScannerDialog(
                                 provider.unbindAll()
                                 val cam = provider.bindToLifecycle(
                                     lifecycleOwner,
-                                    CameraSelector.DEFAULT_BACK_CAMERA,
+                                    selector,
                                     preview,
                                     analysis
                                 )

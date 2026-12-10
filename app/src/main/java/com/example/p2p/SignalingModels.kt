@@ -68,7 +68,11 @@ enum class SignalType {
     CHAT_MEDIA_CHUNK,
     CHAT_MEDIA_END,
     CHAT_MEDIA_CANCEL,
-    MISSED_CALL_SYNC
+    MISSED_CALL_SYNC,
+    AVATAR_REQUEST,
+    AVATAR_SYNC_START,
+    AVATAR_SYNC_CHUNK,
+    AVATAR_SYNC_END
 }
 
 enum class InviteKind {

@@ -226,6 +226,7 @@ fun ChatScreen(
     var recordingSeconds by remember { mutableLongStateOf(0L) }
     var mediaRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
     var activeVoiceFile by remember { mutableStateOf<File?>(null) }
+    var recordingAmplitudes by remember { mutableStateOf(List(22) { 0.14f }) }
 
     // Inline audio playback & scrubber state
     var playingMessageId by remember { mutableStateOf<String?>(null) }
@@ -291,7 +292,23 @@ fun ChatScreen(
         }
     }
 
+    // Sample live microphone amplitude every 60ms while recording for real-time voice waveform
+    LaunchedEffect(isRecordingVoice, mediaRecorder) {
+        if (!isRecordingVoice) {
+            recordingAmplitudes = List(22) { 0.14f }
+            return@LaunchedEffect
+        }
+        while (isRecordingVoice) {
+            val rawAmp = runCatching { mediaRecorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+            val normalized = (kotlin.math.sqrt((rawAmp.coerceIn(0, 32767) / 32767.0)).toFloat())
+                .coerceIn(0.14f, 1.0f)
+            recordingAmplitudes = recordingAmplitudes.drop(1) + normalized
+            delay(65L)
+        }
+    }
+
     fun startVoiceRecording(pttHold: Boolean) {
+        if (isRecordingVoice) return
         try {
             val file = ChatMediaStorage.createVoiceNoteFile(context, peerId = friend.friendDeviceId)
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -313,6 +330,7 @@ fun ChatScreen(
             mediaRecorder = recorder
             activeVoiceFile = file
             recordingSeconds = 0L
+            recordingAmplitudes = List(22) { 0.16f }
             isPttHoldMode = pttHold
             isRecordingVoice = true
         } catch (_: Exception) {
@@ -321,6 +339,7 @@ fun ChatScreen(
     }
 
     fun finishVoiceRecording(send: Boolean) {
+        if (!isRecordingVoice && mediaRecorder == null) return
         val file = activeVoiceFile
         val secs = recordingSeconds.coerceAtLeast(1L)
         try {
@@ -335,6 +354,7 @@ fun ChatScreen(
         isRecordingVoice = false
         isPttHoldMode = false
         activeVoiceFile = null
+        recordingAmplitudes = List(22) { 0.14f }
         if (send && file != null && file.exists() && file.length() > 0) {
             onSendMedia(file, ChatMessageType.VOICE_NOTE, "audio/mp4", "", false, secs, 0L)
         } else if (file != null) {
@@ -1050,49 +1070,74 @@ fun ChatScreen(
                         .windowInsetsPadding(horizontalSafeInsets)
                         .windowInsetsPadding(composerBottomInsets)
                 ) {
-                    if (isRecordingVoice) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            IconButton(onClick = { finishVoiceRecording(send = false) }) {
+                    // Unified composer Row so chat_voice_record_button NEVER unmounts during long-press PTT!
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (isRecordingVoice) {
+                            IconButton(
+                                onClick = { finishVoiceRecording(send = false) },
+                                modifier = Modifier.testTag("chat_voice_cancel_button")
+                            ) {
                                 Icon(Icons.Filled.Delete, contentDescription = "Cancel recording", tint = CallCrimsonDark)
                             }
-                            Icon(Icons.Filled.GraphicEq, contentDescription = null, tint = OnlinePulseGreen)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Recording ${formatDuration(recordingSeconds)}",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (isPttHoldMode) "Release to send voice note" else "Tap send when finished",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (!isPttHoldMode) {
-                                Button(
-                                    onClick = { finishVoiceRecording(send = true) },
-                                    shape = CircleShape,
-                                    contentPadding = PaddingValues(0.dp),
-                                    modifier = Modifier.size(48.dp)
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(24.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send voice note")
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .clip(CircleShape)
+                                            .background(CallCrimsonDark)
+                                    )
+                                    Text(
+                                        text = formatDuration(recordingSeconds),
+                                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    // Live real-time voice waveform matching audio playback visualizer
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(26.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        recordingAmplitudes.forEachIndexed { idx, amp ->
+                                            val barHeight = (5f + amp * 20f).dp
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(3.dp)
+                                                    .height(barHeight)
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(
+                                                        if (amp > 0.28f || idx >= recordingAmplitudes.size - 4) OnlinePulseGreen
+                                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                                    )
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = if (isPttHoldMode) "Release" else "Live",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = OnlinePulseGreen
+                                    )
                                 }
                             }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        } else {
                             IconButton(
                                 onClick = { showAttachSheet = true },
                                 modifier = Modifier.testTag("chat_attach_button")
@@ -1148,61 +1193,78 @@ fun ChatScreen(
                                     }
                                 }
                             }
+                        }
 
-                            if (draftText.isNotBlank()) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary)
-                                        .clickable {
-                                            val toSend = draftText
-                                            draftText = ""
-                                            onTypingChanged(false)
-                                            onSendText(toSend)
-                                        }
-                                        .testTag("chat_send_button"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.onPrimary)
-                                }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .size(48.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary)
-                                        .pointerInput(Unit) {
-                                            detectTapGestures(
-                                                onTap = {
+                        if (!isRecordingVoice && draftText.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .clickable {
+                                        val toSend = draftText
+                                        draftText = ""
+                                        onTypingChanged(false)
+                                        onSendText(toSend)
+                                    }
+                                    .testTag("chat_send_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.onPrimary)
+                            }
+                        } else {
+                            // Permanently mounted during both idle & recording so long-press NEVER hides or cancels!
+                            val recordBg = when {
+                                isRecordingVoice && isPttHoldMode -> CallCrimsonDark
+                                isRecordingVoice -> OnlinePulseGreen
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                            val recordTint = if (isRecordingVoice) Color.White else MaterialTheme.colorScheme.onPrimary
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isRecordingVoice && isPttHoldMode) 52.dp else 48.dp)
+                                    .clip(CircleShape)
+                                    .background(recordBg)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onTap = {
+                                                if (isRecordingVoice) {
+                                                    finishVoiceRecording(send = true)
+                                                } else {
                                                     val granted = ContextCompat.checkSelfPermission(
                                                         context,
                                                         Manifest.permission.RECORD_AUDIO
                                                     ) == PackageManager.PERMISSION_GRANTED
                                                     if (granted) startVoiceRecording(pttHold = false)
                                                     else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                                },
-                                                onLongPress = {
+                                                }
+                                            },
+                                            onLongPress = {
+                                                if (!isRecordingVoice) {
                                                     val granted = ContextCompat.checkSelfPermission(
                                                         context,
                                                         Manifest.permission.RECORD_AUDIO
                                                     ) == PackageManager.PERMISSION_GRANTED
                                                     if (granted) startVoiceRecording(pttHold = true)
                                                     else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                                },
-                                                onPress = {
-                                                    val released = tryAwaitRelease()
-                                                    if (released && isRecordingVoice && isPttHoldMode) {
-                                                        finishVoiceRecording(send = true)
-                                                    }
                                                 }
-                                            )
-                                        }
-                                        .testTag("chat_voice_record_button"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Filled.Mic, contentDescription = "Tap or hold to record voice note", tint = MaterialTheme.colorScheme.onPrimary)
-                                }
+                                            },
+                                            onPress = {
+                                                val released = tryAwaitRelease()
+                                                if (released && isRecordingVoice && isPttHoldMode) {
+                                                    finishVoiceRecording(send = true)
+                                                }
+                                            }
+                                        )
+                                    }
+                                    .testTag("chat_voice_record_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isRecordingVoice && !isPttHoldMode) Icons.AutoMirrored.Filled.Send else Icons.Filled.Mic,
+                                    contentDescription = if (isRecordingVoice) "Send voice note" else "Tap or hold to record voice note",
+                                    tint = recordTint
+                                )
                             }
                         }
                     }

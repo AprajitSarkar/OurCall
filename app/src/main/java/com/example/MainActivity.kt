@@ -117,9 +117,10 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(settings.secureScreenEnabled, activeCall.isPrivacyShieldActive, activeCall.phase) {
                 val shouldBlockCapture = activeCall.phase != CallPhase.IDLE &&
                     (settings.secureScreenEnabled || activeCall.isPrivacyShieldActive)
-                if (shouldBlockCapture) {
+                val isCurrentlySecure = (window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+                if (shouldBlockCapture && !isCurrentlySecure) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } else {
+                } else if (!shouldBlockCapture && isCurrentlySecure) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
             }
@@ -205,22 +206,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun configureUniversalCutoutAndCustomStatusBar() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        val targetCutoutMode = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ->
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            else -> null
+        }
+        if (targetCutoutMode != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val attrs = window.attributes
+            if (attrs.layoutInDisplayCutoutMode != targetCutoutMode) {
+                attrs.layoutInDisplayCutoutMode = targetCutoutMode
+                window.attributes = attrs
             }
         }
         hideSystemStatusBar()
     }
 
     private fun hideSystemStatusBar() {
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.statusBars())
+        window.decorView.post {
+            if (!isFinishing && !isDestroyed) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            }
+        }
     }
 }
 
@@ -696,6 +706,8 @@ private fun OurCallRoot(
                     onCheckUpdatesNow = viewModel::checkForUpdatesNow,
                     onOpenUpdateScreen = viewModel::openUpdateScreen,
                     onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
+                    onProfilePhotoSelected = { uri -> viewModel.updateMyProfileAvatar(context, uri) },
+                    onRemoveProfilePhoto = { viewModel.removeMyProfileAvatar(context) },
                     onTriggerRecoveryScan = viewModel::triggerRecoveryScan
                 )
             }
@@ -821,7 +833,15 @@ private fun OurCallRoot(
             if (detectedRelease != null) {
                 AppUpdateScreen(
                     release = detectedRelease,
-                    onOpenGitHubInstall = {
+                    updateState = updateState,
+                    onStartInAppDownload = {
+                        viewModel.startInAppUpdateDownload(detectedRelease)
+                    },
+                    onCancelDownload = viewModel::cancelInAppUpdateDownload,
+                    onOpenDownloads = {
+                        viewModel.openDownloadedUpdatesFolder(context)
+                    },
+                    onOpenGitHubReleasePage = {
                         viewModel.launchExternalGitHubUpdate(context, detectedRelease)
                     },
                     onRemindLater = viewModel::dismissUpdatePrompt,
@@ -836,19 +856,27 @@ private fun OurCallRoot(
             AlertDialog(
                 onDismissRequest = viewModel::dismissPeerVersionPrompt,
                 containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                title = { Text("Newer Version Available") },
+                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                title = {
+                    Text(
+                        text = "Newer Version Available",
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                },
                 text = {
                     Text(
-                        "@${peerNotice.peerUsername} has the latest version of OurCall (v${peerNotice.peerVersion}). You are currently on v${BuildConfig.VERSION_NAME}. Do you want to update now?",
-                        style = MaterialTheme.typography.bodyMedium
+                        "@${peerNotice.peerUsername} has the latest version of OurCall (v${peerNotice.peerVersion}). You are currently on v${BuildConfig.VERSION_NAME}. Download the update inside OurCall now?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 },
                 confirmButton = {
                     Button(
-                        onClick = { viewModel.acceptPeerVersionUpdate(context) },
+                        onClick = { viewModel.acceptPeerVersionUpdate() },
                         modifier = Modifier.testTag("accept_peer_update_button")
                     ) {
-                        Text("Update")
+                        Text("Download Update")
                     }
                 },
                 dismissButton = {

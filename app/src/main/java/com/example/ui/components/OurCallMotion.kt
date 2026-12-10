@@ -12,6 +12,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -35,11 +37,15 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.chat.AvatarStore
 import com.example.ui.theme.OnlinePulseGreen
 import com.example.ui.theme.PeerAvatarPalettes
 import kotlin.math.abs
@@ -69,9 +75,11 @@ object HighRefreshRateHelper {
                 ?: currentMode
 
             val lp = activity.window.attributes
-            lp.preferredDisplayModeId = bestMode.modeId
-            lp.preferredRefreshRate = bestMode.refreshRate
-            activity.window.attributes = lp
+            if (lp.preferredDisplayModeId != bestMode.modeId && bestMode.modeId != currentMode.modeId) {
+                lp.preferredDisplayModeId = bestMode.modeId
+                lp.preferredRefreshRate = bestMode.refreshRate
+                activity.window.attributes = lp
+            }
             bestMode.refreshRate
         } catch (_: Exception) {
             60f
@@ -119,8 +127,31 @@ fun OurCallAvatar(
     username: String,
     isOnline: Boolean,
     size: Dp = 50.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    deviceId: String? = null,
+    isSelf: Boolean = false
 ) {
+    val context = LocalContext.current
+    val myAvatarVer by AvatarStore.myAvatarVersion.collectAsState()
+    val peerAvatarVersions by AvatarStore.peerAvatarVersions.collectAsState()
+
+    val resolvedPeerId = remember(deviceId, username, isSelf, peerAvatarVersions) {
+        if (isSelf) null else (deviceId?.takeIf { it.isNotBlank() } ?: AvatarStore.resolveDeviceIdForUsername(username))
+    }
+    val relevantVersion = if (isSelf) {
+        myAvatarVer
+    } else {
+        resolvedPeerId?.let { peerAvatarVersions[it] } ?: 0L
+    }
+    val avatarBitmap = remember(isSelf, resolvedPeerId, relevantVersion) {
+        val file = when {
+            isSelf -> AvatarStore.getMyAvatarFile(context)
+            !resolvedPeerId.isNullOrBlank() -> AvatarStore.getPeerAvatarFile(context, resolvedPeerId)
+            else -> null
+        }
+        if (file != null) AvatarStore.loadCachedBitmap(file, relevantVersion) else null
+    }
+
     val initials = remember(username) {
         val cleaned = username.trim()
         if (cleaned.isEmpty()) "O"
@@ -135,24 +166,35 @@ fun OurCallAvatar(
     }
 
     Box(modifier = modifier.size(size)) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(colors = listOf(palette.first, palette.second))
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = initials,
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = (size.value * 0.36f).sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.3.sp
-                ),
-                color = Color.White
+        if (avatarBitmap != null) {
+            Image(
+                bitmap = avatarBitmap.asImageBitmap(),
+                contentDescription = "$username profile photo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .background(
+                        Brush.linearGradient(colors = listOf(palette.first, palette.second))
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = initials,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = (size.value * 0.36f).sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.3.sp
+                    ),
+                    color = Color.White
+                )
+            }
         }
         if (isOnline) {
             Box(

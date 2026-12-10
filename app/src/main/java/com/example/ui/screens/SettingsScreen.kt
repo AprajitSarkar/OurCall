@@ -1,6 +1,15 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,18 +41,25 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SyncLock
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +84,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,6 +102,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
 import com.example.R
+import com.example.chat.AvatarStore
 import com.example.crypto.CryptoManager
 import com.example.data.local.AppBackgroundStyle
 import com.example.data.local.AppThemePreset
@@ -138,6 +156,8 @@ fun SettingsScreen(
     onCheckUpdatesNow: () -> Unit = {},
     onOpenUpdateScreen: () -> Unit = {},
     onOpenDiagnostics: () -> Unit = {},
+    onProfilePhotoSelected: (Uri) -> Unit = {},
+    onRemoveProfilePhoto: () -> Unit = {},
     onTriggerRecoveryScan: () -> Unit
 ) {
     val context = LocalContext.current
@@ -145,6 +165,18 @@ fun SettingsScreen(
     val diagnosticsCount = remember(context) { AppDiagnosticsLogger.loadEntries(context).size }
     var showGitHubRepoDialog by remember { mutableStateOf(false) }
     var repoInput by remember(settings.githubRepoSlug) { mutableStateOf(settings.githubRepoSlug) }
+    var cameraQualityExpanded by remember { mutableStateOf(false) }
+    var screenShareQualityExpanded by remember { mutableStateOf(false) }
+    val myAvatarVer by AvatarStore.myAvatarVersion.collectAsState()
+    val hasMyAvatar = remember(myAvatarVer) { AvatarStore.getMyAvatarHash(context).isNotBlank() }
+
+    val profilePhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            onProfilePhotoSelected(uri)
+        }
+    }
 
     if (showGitHubRepoDialog) {
         val normalized = GitHubUpdateManager.normalizeRepoSlug(repoInput)
@@ -152,7 +184,15 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { showGitHubRepoDialog = false },
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            title = { Text("Link GitHub Repository") },
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = {
+                Text(
+                    text = "Link GitHub Repository",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
@@ -167,6 +207,17 @@ fun SettingsScreen(
                         label = { Text("owner/repo") },
                         placeholder = { Text("username/OurCall") },
                         isError = !isValid,
+                        colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                            focusedLabelColor = MaterialTheme.colorScheme.primary,
+                            unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            focusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unfocusedPlaceholderColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            cursorColor = MaterialTheme.colorScheme.primary
+                        ),
                         supportingText = if (!isValid) {
                             { Text("Use format owner/repo (e.g. aprajit/OurCall)") }
                         } else null,
@@ -189,7 +240,9 @@ fun SettingsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showGitHubRepoDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showGitHubRepoDialog = false }) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.primary)
+                }
             }
         )
     }
@@ -204,6 +257,7 @@ fun SettingsScreen(
 
         Scaffold(
             containerColor = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onBackground,
             contentWindowInsets = WindowInsets.navigationBars.union(WindowInsets.navigationBarsIgnoringVisibility),
             topBar = {
                 Column(
@@ -217,12 +271,15 @@ fun SettingsScreen(
                     TopAppBar(
                         windowInsets = WindowInsets(0, 0, 0, 0),
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent
+                            containerColor = Color.Transparent,
+                            titleContentColor = MaterialTheme.colorScheme.onBackground,
+                            navigationIconContentColor = MaterialTheme.colorScheme.onBackground
                         ),
                         title = {
                             Text(
                                 text = stringResource(R.string.settings_title),
-                                style = MaterialTheme.typography.titleLarge
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground
                             )
                         },
                         navigationIcon = {
@@ -253,7 +310,7 @@ fun SettingsScreen(
                     .fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 36.dp)
             ) {
-                // Identity & Hardware Capabilities Header
+                // Identity, Profile Photo Upload & Hardware Capabilities Header
                 item {
                     Column(
                         modifier = Modifier
@@ -265,15 +322,44 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            OurCallAvatar(
-                                username = profile?.username ?: "O",
-                                isOnline = true,
-                                size = 60.dp
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(68.dp)
+                                    .clickable {
+                                        profilePhotoPicker.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    }
+                                    .testTag("profile_avatar_upload_button")
+                            ) {
+                                OurCallAvatar(
+                                    username = profile?.username ?: "O",
+                                    isOnline = false,
+                                    size = 66.dp,
+                                    isSelf = true
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .align(Alignment.BottomEnd)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .border(2.dp, MaterialTheme.colorScheme.background, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CameraAlt,
+                                        contentDescription = "Upload profile picture",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "@${profile?.username ?: "local"}",
-                                    style = MaterialTheme.typography.titleLarge
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
                                     text = "$friendsCount friends • $callsCount calls stored locally",
@@ -289,6 +375,41 @@ fun SettingsScreen(
                                     fontFamily = MonoFontFamily,
                                     color = MaterialTheme.colorScheme.primary
                                 )
+                            }
+                        }
+
+                        // Profile Picture Upload / Sync Action Row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    profilePhotoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .testTag("upload_profile_photo_button")
+                            ) {
+                                Icon(Icons.Filled.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = if (hasMyAvatar) "Change Profile Photo" else "Upload Profile Photo",
+                                    maxLines = 1
+                                )
+                            }
+                            if (hasMyAvatar) {
+                                TextButton(
+                                    onClick = onRemoveProfilePhoto,
+                                    modifier = Modifier.testTag("remove_profile_photo_button")
+                                ) {
+                                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
 
@@ -337,88 +458,168 @@ fun SettingsScreen(
                     FullHairline()
                 }
 
-                // Section: Camera Video Quality Defaults
+                // Section: Camera Video Quality Defaults (Collapsed by default)
                 item {
-                    SectionLabel("CAMERA VIDEO QUALITY")
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .clickable { cameraQualityExpanded = !cameraQualityExpanded }
+                            .padding(horizontal = 20.dp, vertical = 15.dp)
+                            .testTag("toggle_camera_quality_section"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            "Auto adapts to network speed. Selecting a resolution & FPS locks that exact camera quality.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Icon(
+                            imageVector = Icons.Filled.Videocam,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Text("Camera Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            ResolutionOption.entries.forEach { option ->
-                                QualityFilterChip(
-                                    label = option.label,
-                                    selected = settings.cameraResolution == option,
-                                    onClick = { onCameraResolutionChanged(option) }
-                                )
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Camera Video Quality",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${settings.cameraResolution.label} • ${settings.cameraFps.label}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
-                        Text("Camera Frame Rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        Icon(
+                            imageVector = if (cameraQualityExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = if (cameraQualityExpanded) "Collapse camera video quality" else "Expand camera video quality",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = cameraQualityExpanded,
+                        enter = expandVertically(),
+                        exit = shrinkVertically()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 20.dp, end = 20.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            FpsOption.entries.forEach { option ->
-                                QualityFilterChip(
-                                    label = option.label,
-                                    selected = settings.cameraFps == option,
-                                    onClick = { onCameraFpsChanged(option) }
-                                )
+                            Text(
+                                "Auto adapts to network speed. Selecting a resolution & FPS locks that exact camera quality for the call.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text("Camera Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ResolutionOption.entries.forEach { option ->
+                                    QualityFilterChip(
+                                        label = option.label,
+                                        selected = settings.cameraResolution == option,
+                                        onClick = { onCameraResolutionChanged(option) }
+                                    )
+                                }
+                            }
+                            Text("Camera Frame Rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FpsOption.entries.forEach { option ->
+                                    QualityFilterChip(
+                                        label = option.label,
+                                        selected = settings.cameraFps == option,
+                                        onClick = { onCameraFpsChanged(option) }
+                                    )
+                                }
                             }
                         }
                     }
                     FullHairline()
                 }
 
-                // Section: Screen Share Quality Defaults
+                // Section: Screen Share Quality Defaults (Collapsed by default)
                 item {
-                    SectionLabel("SCREEN SHARE QUALITY")
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                            .clickable { screenShareQualityExpanded = !screenShareQualityExpanded }
+                            .padding(horizontal = 20.dp, vertical = 15.dp)
+                            .testTag("toggle_screen_share_quality_section"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            "Auto adapts to network speed. Selecting 1080p • 60 FPS (or any target) forces that exact resolution & FPS with system audio.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Icon(
+                            imageVector = Icons.Filled.ScreenShare,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Text("Screen Share Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            ResolutionOption.entries.forEach { option ->
-                                QualityFilterChip(
-                                    label = option.label,
-                                    selected = settings.screenShareResolution == option,
-                                    onClick = { onScreenShareResolutionChanged(option) }
-                                )
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Screen Share Quality",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${settings.screenShareResolution.label} • ${settings.screenShareFps.label}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
-                        Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        Icon(
+                            imageVector = if (screenShareQualityExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = if (screenShareQualityExpanded) "Collapse screen share quality" else "Expand screen share quality",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = screenShareQualityExpanded,
+                        enter = expandVertically(),
+                        exit = shrinkVertically()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 20.dp, end = 20.dp, bottom = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            FpsOption.entries.forEach { option ->
-                                QualityFilterChip(
-                                    label = option.label,
-                                    selected = settings.screenShareFps == option,
-                                    onClick = { onScreenShareFpsChanged(option) }
-                                )
+                            Text(
+                                "Auto adapts to network speed. Selecting 1080p • 60 FPS (or any target) forces that exact resolution & FPS with system audio.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text("Screen Share Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                ResolutionOption.entries.forEach { option ->
+                                    QualityFilterChip(
+                                        label = option.label,
+                                        selected = settings.screenShareResolution == option,
+                                        onClick = { onScreenShareResolutionChanged(option) }
+                                    )
+                                }
+                            }
+                            Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FpsOption.entries.forEach { option ->
+                                    QualityFilterChip(
+                                        label = option.label,
+                                        selected = settings.screenShareFps == option,
+                                        onClick = { onScreenShareFpsChanged(option) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -598,7 +799,11 @@ fun SettingsScreen(
                             modifier = Modifier.size(22.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(text = "Linked GitHub Repository", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "Linked GitHub Repository",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
                             Text(
                                 text = settings.githubRepoSlug.ifBlank { "Tap to link owner/repo (auto-linked on GitHub builds)" },
                                 style = MaterialTheme.typography.bodySmall,
@@ -698,7 +903,11 @@ fun SettingsScreen(
                             modifier = Modifier.size(22.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(text = "Diagnostics & Crash Logs", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "Diagnostics & Crash Logs",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
                             Text(
                                 text = "$diagnosticsCount logged event(s) saved in OurCallLogs • Copy or clear anytime",
                                 style = MaterialTheme.typography.bodySmall,
@@ -709,6 +918,93 @@ fun SettingsScreen(
                             imageVector = Icons.Filled.ChevronRight,
                             contentDescription = "Open Diagnostics Logs",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FullHairline()
+                }
+
+                // Section: About & Admin Credit
+                item {
+                    val resolvedRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                    val githubUrl = if (resolvedRepoSlug.isNotBlank()) "https://github.com/$resolvedRepoSlug" else ""
+
+                    SectionLabel("ABOUT")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (githubUrl.isNotBlank()) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(githubUrl)).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                } else {
+                                    repoInput = settings.githubRepoSlug
+                                    showGitHubRepoDialog = true
+                                }
+                            }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("about_admin_github_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Aprajit Sarkar",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = RoundedCornerShape(50)
+                                ) {
+                                    Text(
+                                        text = "Admin",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Creator & Maintainer of OurCall",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = if (resolvedRepoSlug.isNotBlank()) {
+                                    "github.com/$resolvedRepoSlug"
+                                } else {
+                                    "Tap to link GitHub repository"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = if (resolvedRepoSlug.isNotBlank()) MonoFontFamily else null,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Icon(
+                            imageVector = if (resolvedRepoSlug.isNotBlank()) Icons.Filled.OpenInNew else Icons.Filled.ChevronRight,
+                            contentDescription = if (resolvedRepoSlug.isNotBlank()) "Open GitHub repository" else "Link GitHub repository",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     FullHairline()
@@ -811,7 +1107,11 @@ private fun FlatSwitchRow(
             modifier = Modifier.size(22.dp)
         )
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,

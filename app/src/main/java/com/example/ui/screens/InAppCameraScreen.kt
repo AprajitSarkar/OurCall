@@ -2,7 +2,12 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.CamcorderProfile
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -11,6 +16,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -132,6 +138,8 @@ fun InAppCameraDialog(
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var activeVideoFile by remember { mutableStateOf<File?>(null) }
     var cameraControlRef by remember { mutableStateOf<androidx.camera.core.CameraControl?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     LaunchedEffect(isRecording) {
         if (isRecording) {
@@ -146,7 +154,83 @@ fun InAppCameraDialog(
     DisposableEffect(Unit) {
         onDispose {
             runCatching { activeRecording?.stop() }
+            runCatching { cameraProviderRef?.unbindAll() }
         }
+    }
+
+    LaunchedEffect(previewViewRef, hasCameraPerm, useFrontCamera, cameraBindVersion) {
+        val previewView = previewViewRef ?: return@LaunchedEffect
+        if (!hasCameraPerm) return@LaunchedEffect
+        val future = ProcessCameraProvider.getInstance(context)
+        future.addListener({
+            try {
+                val provider = future.get()
+                cameraProviderRef = provider
+                val requestedSelector = if (useFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                val resolvedSelector = when {
+                    runCatching { provider.hasCamera(requestedSelector) }.getOrDefault(false) -> requestedSelector
+                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false) -> CameraSelector.DEFAULT_BACK_CAMERA
+                    runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                    else -> requestedSelector
+                }
+                val resolvedIsFront = resolvedSelector == CameraSelector.DEFAULT_FRONT_CAMERA
+
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val imgCap = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .build()
+
+                val supportsVideoProfiles = hasSupportedVideoEncoderProfiles(context, resolvedIsFront)
+                val vidCap = if (supportsVideoProfiles) {
+                    val qualitySelector = QualitySelector.fromOrderedList(
+                        listOf(Quality.HD, Quality.FHD, Quality.SD, Quality.LOWEST),
+                        FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                    )
+                    val recorder = Recorder.Builder()
+                        .setQualitySelector(qualitySelector)
+                        .build()
+                    VideoCapture.withOutput(recorder)
+                } else {
+                    null
+                }
+
+                provider.unbindAll()
+                val camera = if (vidCap != null) {
+                    try {
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            resolvedSelector,
+                            preview,
+                            imgCap,
+                            vidCap
+                        ).also { videoCapture = vidCap }
+                    } catch (_: Exception) {
+                        videoCapture = null
+                        provider.unbindAll()
+                        provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, imgCap)
+                    }
+                } else {
+                    videoCapture = null
+                    provider.bindToLifecycle(lifecycleOwner, resolvedSelector, preview, imgCap)
+                }
+
+                imageCapture = imgCap
+                cameraControlRef = camera.cameraControl
+                errorMessage = null
+                runCatching {
+                    camera.cameraControl.enableTorch(flashEnabled && !resolvedIsFront && isVideoMode)
+                }
+            } catch (e: Exception) {
+                AppDiagnosticsLogger.logError("Camera", "Failed binding CameraX use cases", e)
+                errorMessage = "Camera unavailable: ${e.message}"
+            }
+        }, ContextCompat.getMainExecutor(context))
     }
 
     fun takePhoto() {
@@ -171,7 +255,11 @@ fun InAppCameraDialog(
     }
 
     fun startVideoRecording() {
-        val vc = videoCapture ?: return
+        val vc = videoCapture
+        if (vc == null) {
+            errorMessage = "Video recording is not supported on this camera"
+            return
+        }
         if (isRecording) return
         val destFile = ChatMediaStorage.createCameraCaptureFile(context, peerId, isVideo = true)
         activeVideoFile = destFile
@@ -232,45 +320,7 @@ fun InAppCameraDialog(
                         PreviewView(ctx).apply {
                             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                             scaleType = PreviewView.ScaleType.FILL_CENTER
-                        }
-                    },
-                    update = { previewView ->
-                        val future = ProcessCameraProvider.getInstance(context)
-                        future.addListener({
-                            try {
-                                val provider = future.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.surfaceProvider = previewView.surfaceProvider
-                                }
-                                val imgCap = ImageCapture.Builder()
-                                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                                    .build()
-                                val recorder = Recorder.Builder()
-                                    .setQualitySelector(QualitySelector.from(Quality.HD))
-                                    .build()
-                                val vidCap = VideoCapture.withOutput(recorder)
-                                val selector = if (useFrontCamera) {
-                                    CameraSelector.DEFAULT_FRONT_CAMERA
-                                } else {
-                                    CameraSelector.DEFAULT_BACK_CAMERA
-                                }
-                                provider.unbindAll()
-                                val camera = provider.bindToLifecycle(
-                                    lifecycleOwner,
-                                    selector,
-                                    preview,
-                                    imgCap,
-                                    vidCap
-                                )
-                                imageCapture = imgCap
-                                videoCapture = vidCap
-                                cameraControlRef = camera.cameraControl
-                                camera.cameraControl.enableTorch(flashEnabled && !useFrontCamera && isVideoMode)
-                            } catch (e: Exception) {
-                                AppDiagnosticsLogger.logError("Camera", "Failed binding CameraX use cases", e)
-                                errorMessage = "Camera unavailable: ${e.message}"
-                            }
-                        }, ContextCompat.getMainExecutor(context))
+                        }.also { previewViewRef = it }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -474,5 +524,49 @@ fun InAppCameraDialog(
                 )
             }
         }
+    }
+}
+
+/**
+ * Verifies whether the requested camera lens exposes at least one valid Camcorder / EncoderProfile
+ * before creating a CameraX VideoCapture use case, preventing `CapabilitiesByQuality: No supported EncoderProfiles`.
+ */
+private fun hasSupportedVideoEncoderProfiles(context: Context, useFrontCamera: Boolean): Boolean {
+    return try {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
+        val targetFacing = if (useFrontCamera) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val cameraId = manager.cameraIdList.firstOrNull { id ->
+            runCatching {
+                manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
+            }.getOrDefault(false)
+        } ?: manager.cameraIdList.firstOrNull() ?: return false
+
+        val qualities = intArrayOf(
+            CamcorderProfile.QUALITY_HIGH,
+            CamcorderProfile.QUALITY_1080P,
+            CamcorderProfile.QUALITY_720P,
+            CamcorderProfile.QUALITY_480P,
+            CamcorderProfile.QUALITY_LOW
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            qualities.any { q ->
+                runCatching {
+                    CamcorderProfile.getAll(cameraId, q)?.videoProfiles?.isNotEmpty() == true
+                }.getOrDefault(false)
+            }
+        } else {
+            val numericId = cameraId.toIntOrNull() ?: return false
+            qualities.any { q ->
+                runCatching {
+                    CamcorderProfile.hasProfile(numericId, q)
+                }.getOrDefault(false)
+            }
+        }
+    } catch (_: Exception) {
+        false
     }
 }

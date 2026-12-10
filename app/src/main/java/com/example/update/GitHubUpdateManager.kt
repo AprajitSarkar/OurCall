@@ -1,14 +1,18 @@
 package com.example.update
 
 import android.Manifest
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -17,6 +21,7 @@ import com.example.MainActivity
 import com.example.R
 import com.example.data.PulseCallRepository
 import com.example.diagnostics.AppDiagnosticsLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +38,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -61,16 +69,24 @@ data class UpdateUiState(
     val availableUpdate: GitHubReleaseInfo? = null,
     val shouldPromptScreen: Boolean = false,
     val lastCheckedMillis: Long = 0L,
-    val statusMessage: String = ""
+    val statusMessage: String = "",
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadSpeedBytesPerSec: Long = 0L,
+    val downloadedFileName: String? = null,
+    val downloadCompleted: Boolean = false,
+    val downloadError: String? = null
 )
 
 /**
- * Play-Policy compliant GitHub Releases background update detector for OurCall.
+ * Play-Policy compliant GitHub Releases update detector & in-app downloader for OurCall.
  *
  * - Queries ONLY the public GitHub Releases HTTPS API (`api.github.com/repos/{owner}/{repo}/releases/latest`).
- * - Never requests `REQUEST_INSTALL_PACKAGES` and never downloads or executes APK binaries inside the app.
- * - When a newer build is detected in the background, surfaces an in-app Update Screen and notification
- *   that opens the verified GitHub Release URL externally via `Intent.ACTION_VIEW`.
+ * - Downloads the verified GitHub Release file inside the app with a real-time progress bar straight into
+ *   the device's Downloads folder (zero storage permissions via MediaStore.Downloads on Android 10+).
+ * - Never requests `REQUEST_INSTALL_PACKAGES` and never executes external code dynamically.
  */
 class GitHubUpdateManager(
     private val context: Context,
@@ -113,6 +129,7 @@ class GitHubUpdateManager(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var downloadJob: Job? = null
     private var lastNotifiedReleaseKey: String? = null
 
     private val _state = MutableStateFlow(UpdateUiState())
@@ -189,12 +206,231 @@ class GitHubUpdateManager(
     }
 
     /**
-     * Opens the verified GitHub Release / APK download page in the system browser
-     * using `Intent.ACTION_VIEW` (Play-Policy compliant external link flow).
+     * Streams the verified GitHub release file inside OurCall with live progress tracking,
+     * saving it directly into the device's Downloads folder without leaving the app.
+     */
+    fun startInAppDownload(release: GitHubReleaseInfo) {
+        val downloadUrl = release.apkDownloadUrl?.takeIf { isVerifiedGitHubUrl(it) }
+        if (downloadUrl.isNullOrBlank()) {
+            _state.update {
+                it.copy(
+                    isDownloading = false,
+                    downloadCompleted = false,
+                    downloadError = "This release does not attach a direct download file yet. Use View on GitHub below."
+                )
+            }
+            return
+        }
+        if (_state.value.isDownloading) return
+
+        val safeVersion = release.versionName.removePrefix("v").replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val fileName = "OurCall-v$safeVersion.apk"
+
+        downloadJob?.cancel()
+        downloadJob = scope.launch {
+            _state.update {
+                it.copy(
+                    isDownloading = true,
+                    downloadProgress = 0f,
+                    downloadedBytes = 0L,
+                    totalBytes = release.apkSizeBytes.coerceAtLeast(0L),
+                    downloadSpeedBytesPerSec = 0L,
+                    downloadedFileName = fileName,
+                    downloadCompleted = false,
+                    downloadError = null,
+                    statusMessage = "Downloading $fileName…"
+                )
+            }
+
+            var mediaStoreUri: Uri? = null
+            var legacyFile: File? = null
+            try {
+                val conn = openConnectionWithVerifiedRedirects(downloadUrl)
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    throw IllegalStateException("GitHub returned HTTP $code")
+                }
+                val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: release.apkSizeBytes.coerceAtLeast(0L)
+                _state.update { it.copy(totalBytes = contentLength) }
+
+                val outputStream: OutputStream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OurCall")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("Unable to create file in Downloads")
+                    mediaStoreUri = uri
+                    resolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Unable to open Downloads output stream")
+                } else {
+                    val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir
+                    dir.mkdirs()
+                    val target = File(dir, fileName)
+                    legacyFile = target
+                    FileOutputStream(target)
+                }
+
+                conn.inputStream.use { input ->
+                    outputStream.use { out ->
+                        val buffer = ByteArray(32 * 1024)
+                        var copied = 0L
+                        var lastTickAt = System.currentTimeMillis()
+                        var bytesSinceTick = 0L
+                        while (isActive) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            out.write(buffer, 0, read)
+                            copied += read
+                            bytesSinceTick += read
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastTickAt
+                            if (elapsed >= 180L) {
+                                val speed = if (elapsed > 0L) (bytesSinceTick * 1000L) / elapsed else 0L
+                                val progress = if (contentLength > 0L) {
+                                    (copied.toFloat() / contentLength.toFloat()).coerceIn(0f, 0.995f)
+                                } else {
+                                    0f
+                                }
+                                _state.update {
+                                    it.copy(
+                                        downloadedBytes = copied,
+                                        totalBytes = contentLength,
+                                        downloadProgress = progress,
+                                        downloadSpeedBytesPerSec = speed
+                                    )
+                                }
+                                lastTickAt = now
+                                bytesSinceTick = 0L
+                            }
+                        }
+                        out.flush()
+                    }
+                }
+                conn.disconnect()
+
+                if (!isActive) throw CancellationException("Download cancelled")
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreUri != null) {
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    context.contentResolver.update(mediaStoreUri, doneValues, null, null)
+                }
+
+                _state.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 1f,
+                        downloadedBytes = it.totalBytes.takeIf { tb -> tb > 0L } ?: it.downloadedBytes,
+                        downloadSpeedBytesPerSec = 0L,
+                        downloadedFileName = fileName,
+                        downloadCompleted = true,
+                        downloadError = null,
+                        statusMessage = "Downloaded $fileName to Downloads/OurCall"
+                    )
+                }
+            } catch (ce: CancellationException) {
+                cleanupIncompleteDownload(mediaStoreUri, legacyFile)
+                _state.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 0f,
+                        downloadedBytes = 0L,
+                        downloadSpeedBytesPerSec = 0L,
+                        downloadCompleted = false,
+                        downloadError = null,
+                        statusMessage = "Download cancelled"
+                    )
+                }
+            } catch (e: Exception) {
+                cleanupIncompleteDownload(mediaStoreUri, legacyFile)
+                AppDiagnosticsLogger.logError("Updates", "In-app download failed", e)
+                _state.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadSpeedBytesPerSec = 0L,
+                        downloadCompleted = false,
+                        downloadError = e.message ?: "Download failed. Please check your connection and try again.",
+                        statusMessage = "Download failed"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelInAppDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+    }
+
+    private fun cleanupIncompleteDownload(mediaStoreUri: Uri?, legacyFile: File?) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaStoreUri != null) {
+                context.contentResolver.delete(mediaStoreUri, null, null)
+            }
+            legacyFile?.delete()
+        } catch (_: Exception) {}
+    }
+
+    private fun openConnectionWithVerifiedRedirects(initialUrl: String): HttpURLConnection {
+        var currentUrl = initialUrl
+        repeat(6) {
+            if (!isVerifiedGitHubUrl(currentUrl)) {
+                throw SecurityException("Blocked unverified redirect host")
+            }
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = 12_000
+                readTimeout = 20_000
+                setRequestProperty("User-Agent", "OurCall-Android/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("Accept", "application/octet-stream")
+            }
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 || code == 308
+            ) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) throw IllegalStateException("Empty redirect location")
+                currentUrl = location
+            } else {
+                return conn
+            }
+        }
+        throw IllegalStateException("Too many redirects")
+    }
+
+    /**
+     * Opens the system Downloads app so the user can review their downloaded update file.
+     */
+    fun openDownloadsFolder(context: Context): Boolean {
+        return try {
+            val intent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("Updates", "Could not open Downloads folder", e)
+            false
+        }
+    }
+
+    /**
+     * Opens the verified GitHub Release page in the system browser as a secondary fallback.
      */
     fun openExternalReleaseUrl(context: Context, release: GitHubReleaseInfo): Boolean {
-        val targetUrl = release.apkDownloadUrl?.takeIf { isVerifiedGitHubUrl(it) }
-            ?: release.releasePageUrl.takeIf { isVerifiedGitHubUrl(it) }
+        val targetUrl = release.releasePageUrl.takeIf { isVerifiedGitHubUrl(it) }
+            ?: release.apkDownloadUrl?.takeIf { isVerifiedGitHubUrl(it) }
             ?: return false
         return try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
@@ -209,41 +445,42 @@ class GitHubUpdateManager(
     }
 
     /**
-     * Opens the verified GitHub Releases page suggested by a peer running a newer OurCall version.
-     * Uses `Intent.ACTION_VIEW` to comply with Android/Google Play security policies (no in-app sideloading).
+     * Links the peer's repo if needed, fetches the latest GitHub release inside OurCall,
+     * opens the in-app Update Screen, and starts the in-app download with progress bar.
      */
-    fun openPeerSuggestedRelease(
-        context: Context,
+    fun startPeerSuggestedInAppUpdate(
         peerRepoSlug: String,
-        fallbackLocalRepoSlug: String
-    ): Boolean {
+        fallbackLocalRepoSlug: String,
+        onError: (String) -> Unit
+    ) {
         val resolvedSlug = normalizeRepoSlug(
             peerRepoSlug.ifBlank { fallbackLocalRepoSlug }.ifBlank { BuildConfig.GITHUB_REPO }
         )
-        if (!isValidRepoSlug(resolvedSlug)) return false
-
-        if (isValidRepoSlug(peerRepoSlug) && fallbackLocalRepoSlug.isBlank()) {
-            scope.launch {
-                repository.setGithubRepoSlug(resolvedSlug)
-                checkForUpdatesInternal(manual = false)
-            }
+        if (!isValidRepoSlug(resolvedSlug)) {
+            onError("Link your GitHub repo in Settings to download the update inside OurCall")
+            return
         }
-
-        val targetUrl = _state.value.availableUpdate
-            ?.takeIf { normalizeRepoSlug(it.repoSlug).equals(resolvedSlug, ignoreCase = true) }
-            ?.let { it.apkDownloadUrl?.takeIf { u -> isVerifiedGitHubUrl(u) } ?: it.releasePageUrl }
-            ?.takeIf { isVerifiedGitHubUrl(it) }
-            ?: "https://github.com/$resolvedSlug/releases/latest"
-
-        return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        scope.launch {
+            if (isValidRepoSlug(peerRepoSlug) && fallbackLocalRepoSlug.isBlank()) {
+                repository.setGithubRepoSlug(resolvedSlug)
             }
-            context.startActivity(intent)
-            true
-        } catch (e: Exception) {
-            AppDiagnosticsLogger.logError("Updates", "Failed to open peer-suggested release URL", e)
-            false
+            val existing = _state.value.availableUpdate
+                ?.takeIf { normalizeRepoSlug(it.repoSlug).equals(resolvedSlug, ignoreCase = true) }
+            val release = existing ?: fetchLatestRelease(resolvedSlug)
+            if (release != null) {
+                _state.update {
+                    it.copy(
+                        availableUpdate = release,
+                        shouldPromptScreen = true,
+                        downloadError = null
+                    )
+                }
+                startInAppDownload(release)
+            } else {
+                withContext(Dispatchers.Main.immediate) {
+                    onError("Could not fetch latest release from $resolvedSlug")
+                }
+            }
         }
     }
 

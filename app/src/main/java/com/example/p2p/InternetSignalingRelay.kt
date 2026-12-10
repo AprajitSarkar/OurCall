@@ -170,6 +170,9 @@ class InternetSignalingRelay(
                 out.flush()
             }
             val code = conn.responseCode
+            if (code !in 200..299) {
+                Log.w(TAG, "Relay publish to $topic returned HTTP $code (wireLen=${body.length})")
+            }
             code in 200..299
         } catch (e: Exception) {
             Log.d(TAG, "Relay publish to $topic skipped/failed: ${e.message}")

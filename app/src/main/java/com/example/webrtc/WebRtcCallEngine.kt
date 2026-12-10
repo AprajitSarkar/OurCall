@@ -84,7 +84,9 @@ class WebRtcCallEngine(private val context: Context) {
         private val STUN_SERVERS = listOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
             PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer()
+            PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer()
         )
     }
 
@@ -277,7 +279,29 @@ class WebRtcCallEngine(private val context: Context) {
 
         val pc = factory?.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                if (sessionSeq.get() != token || state == null) return
+                when (state) {
+                    PeerConnection.IceConnectionState.CONNECTED,
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        if (_connectionState.value != PeerConnection.PeerConnectionState.CONNECTED) {
+                            _connectionState.value = PeerConnection.PeerConnectionState.CONNECTED
+                            try {
+                                audioDeviceModule?.setSpeakerMute(false)
+                                remoteAudioTrack?.setEnabled(true)
+                                remoteAudioTrack?.setVolume((remoteCallAudioVolume * 1.5).toDouble())
+                            } catch (_: Exception) {}
+                            startStatsPolling(token)
+                        }
+                    }
+                    PeerConnection.IceConnectionState.FAILED -> {
+                        if (_connectionState.value != PeerConnection.PeerConnectionState.FAILED) {
+                            _connectionState.value = PeerConnection.PeerConnectionState.FAILED
+                        }
+                    }
+                    else -> Unit
+                }
+            }
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
 
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
@@ -488,6 +512,9 @@ class WebRtcCallEngine(private val context: Context) {
 
         val vSource = factory!!.createVideoSource(false)
         cameraVideoSource = vSource
+        try {
+            vSource.adaptOutputFormat(profile.width, profile.height, profile.fps)
+        } catch (_: Exception) {}
         val helper = SurfaceTextureHelper.create("OurCallCam_$token", eglBase.eglBaseContext)
         cameraTextureHelper = helper
         capturer.initialize(helper, context.applicationContext, vSource.capturerObserver)
@@ -510,7 +537,8 @@ class WebRtcCallEngine(private val context: Context) {
     }
 
     /**
-     * Dynamically adjusts live Camera video quality independently of Screen Share.
+     * Dynamically adjusts live Camera video quality independently of Screen Share,
+     * locking both resolution and frame rate cleanly for the remainder of the call.
      */
     fun updateCameraQuality(
         resolution: ResolutionOption,
@@ -523,9 +551,10 @@ class WebRtcCallEngine(private val context: Context) {
         val profile = CameraCapabilityHelper.selectProfileForOptions(context, activeCameraId, resolution, fpsOption)
         lastCameraProfile = profile
         try {
+            cameraVideoSource?.adaptOutputFormat(profile.width, profile.height, profile.fps)
             cameraCapturer?.changeCaptureFormat(profile.width, profile.height, profile.fps)
         } catch (_: Exception) {}
-        configureHighQualityEncoding(cameraSender, profile, resolution, adaptiveBitrate)
+        configureHighQualityEncoding(cameraSender, profile, resolution, adaptiveBitrate, fpsOption)
         if (!_isScreenSharing.value) {
             _videoTelemetry.value = _videoTelemetry.value.copy(
                 captureLabel = profile.label,
@@ -550,10 +579,11 @@ class WebRtcCallEngine(private val context: Context) {
         if (!_isScreenSharing.value) return
         val profile = CameraCapabilityHelper.screenProfileForOptions(context, resolution, fpsOption)
         try {
+            screenVideoSource?.adaptOutputFormat(profile.width, profile.height, profile.fps)
             screenCapturer?.changeCaptureFormat(profile.width, profile.height, profile.fps)
         } catch (_: Exception) {}
         val activeScreenSender = if (usingLegacySingleSenderForScreen) cameraSender else screenSender
-        configureHighQualityEncoding(activeScreenSender, profile, resolution, adaptiveBitrate)
+        configureHighQualityEncoding(activeScreenSender, profile, resolution, adaptiveBitrate, fpsOption)
         _videoTelemetry.value = _videoTelemetry.value.copy(
             captureLabel = profile.label,
             actualResolution = "${profile.width}x${profile.height}",
@@ -592,6 +622,9 @@ class WebRtcCallEngine(private val context: Context) {
 
             val sSource = f.createVideoSource(true)
             screenVideoSource = sSource
+            try {
+                sSource.adaptOutputFormat(profile.width, profile.height, profile.fps)
+            } catch (_: Exception) {}
             val helper = SurfaceTextureHelper.create("OurCallScreen_${sessionSeq.get()}", eglBase.eglBaseContext)
             screenTextureHelper = helper
             capturer.initialize(helper, context.applicationContext, sSource.capturerObserver)
@@ -682,32 +715,38 @@ class WebRtcCallEngine(private val context: Context) {
     }
 
     /**
-     * Enforces forced exact target resolution + FPS when the user picks a specific resolution
-     * (DegradationPreference.DISABLED + scaleResolutionDownBy = 1.0 + high min/max bitrate),
-     * while allowing smooth network-driven BALANCED adaptation when ResolutionOption.AUTO is selected.
+     * Enforces forced exact target resolution + FPS when the user locks a specific resolution or high FPS:
+     * - Locked resolution -> DegradationPreference.DISABLED + scaleResolutionDownBy = 1.0 + high minBitrate floor
+     * - Auto resolution with high FPS (60/90/120fps) -> DegradationPreference.MAINTAIN_FRAMERATE so FPS stays locked
+     * - Auto resolution + 30fps -> DegradationPreference.BALANCED
      */
     private fun configureHighQualityEncoding(
         sender: RtpSender?,
         profile: CameraCaptureProfile,
         resolutionOption: ResolutionOption,
-        adaptiveBitrate: Boolean
+        adaptiveBitrate: Boolean,
+        fpsOption: FpsOption = currentCameraFps
     ) {
         if (sender == null) return
         try {
-            val isForcedTarget = resolutionOption != ResolutionOption.AUTO
+            val isForcedResolution = resolutionOption != ResolutionOption.AUTO
+            val isHighFpsLocked = fpsOption.fps >= 60
             val params = sender.parameters
-            params.degradationPreference = if (isForcedTarget) {
-                RtpParameters.DegradationPreference.DISABLED
-            } else {
-                RtpParameters.DegradationPreference.BALANCED
+            params.degradationPreference = when {
+                isForcedResolution -> RtpParameters.DegradationPreference.DISABLED
+                isHighFpsLocked -> RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+                else -> RtpParameters.DegradationPreference.BALANCED
             }
+            val fpsScale = (profile.fps / 30.0).coerceIn(1.0, 2.5)
+            val targetMaxBitrate = (profile.maxBitrateBps * fpsScale).toInt().coerceAtMost(24_000_000)
             params.encodings.forEach { encoding ->
                 encoding.scaleResolutionDownBy = 1.0
-                encoding.maxBitrateBps = profile.maxBitrateBps
+                encoding.maxBitrateBps = targetMaxBitrate
                 encoding.minBitrateBps = when {
-                    isForcedTarget -> (profile.maxBitrateBps * 3) / 5
-                    adaptiveBitrate -> 350_000
-                    else -> profile.maxBitrateBps / 2
+                    isForcedResolution -> (targetMaxBitrate * 3) / 5
+                    isHighFpsLocked -> (targetMaxBitrate * 2) / 5
+                    adaptiveBitrate -> 450_000
+                    else -> targetMaxBitrate / 2
                 }
                 encoding.maxFramerate = profile.fps
             }
@@ -935,6 +974,32 @@ class WebRtcCallEngine(private val context: Context) {
             override fun onCameraSwitchDone(isFront: Boolean) {
                 currentIsFrontCamera = isFront
                 _isFrontCamera.value = isFront
+                // Re-apply the call's locked resolution & FPS on the newly active camera lens!
+                try {
+                    val enumerator = Camera2Enumerator(context.applicationContext)
+                    val matchedId = enumerator.deviceNames.firstOrNull {
+                        if (isFront) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it)
+                    }
+                    if (matchedId != null) {
+                        activeCameraId = matchedId
+                    }
+                    val lockedProfile = CameraCapabilityHelper.selectProfileForOptions(
+                        context,
+                        activeCameraId,
+                        currentCameraResolution,
+                        currentCameraFps
+                    )
+                    lastCameraProfile = lockedProfile
+                    cameraVideoSource?.adaptOutputFormat(lockedProfile.width, lockedProfile.height, lockedProfile.fps)
+                    cameraCapturer?.changeCaptureFormat(lockedProfile.width, lockedProfile.height, lockedProfile.fps)
+                    configureHighQualityEncoding(
+                        cameraSender,
+                        lockedProfile,
+                        currentCameraResolution,
+                        currentAdaptiveBitrate,
+                        currentCameraFps
+                    )
+                } catch (_: Exception) {}
             }
             override fun onCameraSwitchError(errorDescription: String?) {
                 Log.w(TAG, "Camera switch error: $errorDescription")

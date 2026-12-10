@@ -9,6 +9,7 @@ import android.util.Base64
 import android.util.Log
 import com.example.BuildConfig
 import com.example.call.CallNotificationManager
+import com.example.chat.AvatarStore
 import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
 import com.example.data.PulseCallRepository
@@ -73,7 +74,7 @@ class LocalNetworkSignaling(
         private const val SOCKET_TIMEOUT_MS = 6000
         private const val LAN_CONNECT_TIMEOUT_MS = 1800
         private const val MEDIA_CHUNK_BYTES = 48 * 1024
-        private const val RELAY_MEDIA_CHUNK_BYTES = 2048
+        private const val RELAY_MEDIA_CHUNK_BYTES = 1600
         private const val PEER_STALE_TIMEOUT_MS = 32_000L
 
         private val PRIVATE_ENCRYPTED_TYPES = setOf(
@@ -89,7 +90,11 @@ class LocalNetworkSignaling(
             SignalType.CHAT_MEDIA_CHUNK,
             SignalType.CHAT_MEDIA_END,
             SignalType.CHAT_MEDIA_CANCEL,
-            SignalType.MISSED_CALL_SYNC
+            SignalType.MISSED_CALL_SYNC,
+            SignalType.AVATAR_REQUEST,
+            SignalType.AVATAR_SYNC_START,
+            SignalType.AVATAR_SYNC_CHUNK,
+            SignalType.AVATAR_SYNC_END
         )
     }
 
@@ -178,7 +183,17 @@ class LocalNetworkSignaling(
         val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
     )
 
+    private data class IncomingAvatarBuffer(
+        val peerDeviceId: String,
+        val avatarHash: String,
+        val totalChunks: Int,
+        val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
+    )
+
     private val incomingMediaBuffers = ConcurrentHashMap<String, IncomingMediaBuffer>()
+    private val incomingAvatarBuffers = ConcurrentHashMap<String, IncomingAvatarBuffer>()
+    private val syncedAvatarHashByPeer = ConcurrentHashMap<String, String>()
+    private val activeAvatarPushPeers = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     var activeOpenChatPeerId: String? = null
@@ -1045,11 +1060,13 @@ class LocalNetworkSignaling(
             repository.saveChatMessage(entity)
 
             val target = resolvePeerTarget(peerDeviceId)
-            if (!isOnline || target == null) {
+            if (target == null) {
                 repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
                 return@launch
             }
 
+            // Always attempt immediate transmission (LAN if known, otherwise Internet Relay)
+            // instead of blocking on local _discoveredPeers heartbeat timing!
             transmitQueuedMediaMessage(entity, profile, target)
         }
     }
@@ -1128,19 +1145,27 @@ class LocalNetworkSignaling(
                 if (read <= 0) break
                 val slice = if (read == buf.size) buf else buf.copyOf(read)
                 val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
-                val chunkOk = sendPrivateOrSigned(
-                    host = target.first,
-                    port = target.second,
-                    targetDeviceId = entity.peerDeviceId,
-                    targetPublicKey = target.third,
-                    type = SignalType.CHAT_MEDIA_CHUNK,
-                    profile = profile,
-                    extra = JSONObject().apply {
-                        put("messageId", msgId)
-                        put("index", chunkIndex)
-                        put("data", encoded)
+                var chunkOk = false
+                val maxAttempts = if (isRelayRoute) 3 else 1
+                for (attempt in 1..maxAttempts) {
+                    chunkOk = sendPrivateOrSigned(
+                        host = target.first,
+                        port = target.second,
+                        targetDeviceId = entity.peerDeviceId,
+                        targetPublicKey = target.third,
+                        type = SignalType.CHAT_MEDIA_CHUNK,
+                        profile = profile,
+                        extra = JSONObject().apply {
+                            put("messageId", msgId)
+                            put("index", chunkIndex)
+                            put("data", encoded)
+                        }
+                    )
+                    if (chunkOk) break
+                    if (attempt < maxAttempts) {
+                        delay(350L * attempt)
                     }
-                )
+                }
                 if (!chunkOk) {
                     aborted = true
                     break
@@ -1148,6 +1173,9 @@ class LocalNetworkSignaling(
                 chunkIndex++
                 val progress = (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
                 _transferProgress.update { it + (msgId to progress) }
+                if (isRelayRoute) {
+                    delay(85L)
+                }
             }
         }
 
@@ -1262,6 +1290,134 @@ class LocalNetworkSignaling(
     fun cancelMediaTransfer(messageId: String) {
         cancelledTransfers.add(messageId)
         _transferProgress.update { it - messageId }
+    }
+
+    /**
+     * Immediately pings a specific peer over LAN/Relay and flushes any queued outgoing messages,
+     * voice notes, files, or profile picture updates when the user opens their chat.
+     */
+    fun pingPeerAndFlush(peerDeviceId: String) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            val target = resolvePeerTarget(peerDeviceId) ?: return@launch
+            val myRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            val myAvatarHash = AvatarStore.getMyAvatarHash(context)
+            sendSignedEnvelope(
+                host = target.first,
+                port = target.second,
+                type = SignalType.HELLO,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("listenPort", localPort)
+                    put("publicDiscoverable", settings.publicDiscoverable)
+                    put("pairCode", _myPairCode.value)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                    put("githubRepo", myRepoSlug)
+                    put("avatarHash", myAvatarHash)
+                },
+                targetDeviceId = peerDeviceId,
+                preferRelayAlso = true
+            )
+            flushPendingForPeer(peerDeviceId)
+            syncMyAvatarToPeer(peerDeviceId)
+        }
+    }
+
+    /**
+     * Broadcasts our newly uploaded profile photo to all currently online friends immediately.
+     * Offline friends will receive it automatically the instant they come online.
+     */
+    fun broadcastMyAvatarToOnlinePeers() {
+        syncedAvatarHashByPeer.clear()
+        scope.launch {
+            val onlineIds = _discoveredPeers.value.keys.toList()
+            val friendIds = repository.getFriendsOnce().map { it.friendDeviceId }.toSet()
+            onlineIds.filter { it in friendIds }.forEach { peerId ->
+                syncMyAvatarToPeer(peerId)
+            }
+        }
+    }
+
+    private fun syncMyAvatarToPeer(peerDeviceId: String, force: Boolean = false) {
+        val myHash = AvatarStore.getMyAvatarHash(context)
+        if (myHash.isBlank()) return
+        if (!force && syncedAvatarHashByPeer[peerDeviceId] == myHash) return
+        if (!activeAvatarPushPeers.add(peerDeviceId)) return
+
+        scope.launch {
+            try {
+                val bytes = AvatarStore.getMyAvatarBytes(context) ?: return@launch
+                val profile = repository.getProfileOnce() ?: return@launch
+                val target = resolvePeerTarget(peerDeviceId) ?: return@launch
+                val isRelayRoute = target.first == RELAY_HOST || target.second <= 0
+                val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
+                val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+
+                val startOk = sendPrivateOrSigned(
+                    host = target.first,
+                    port = target.second,
+                    targetDeviceId = peerDeviceId,
+                    targetPublicKey = target.third,
+                    type = SignalType.AVATAR_SYNC_START,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("avatarHash", myHash)
+                        put("totalChunks", totalChunks)
+                        put("listenPort", localPort)
+                    }
+                )
+                if (!startOk) return@launch
+
+                for (idx in 0 until totalChunks) {
+                    val from = idx * chunkSize
+                    val to = minOf(bytes.size, from + chunkSize)
+                    val slice = bytes.copyOfRange(from, to)
+                    val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+                    var ok = false
+                    val attempts = if (isRelayRoute) 3 else 1
+                    for (a in 1..attempts) {
+                        ok = sendPrivateOrSigned(
+                            host = target.first,
+                            port = target.second,
+                            targetDeviceId = peerDeviceId,
+                            targetPublicKey = target.third,
+                            type = SignalType.AVATAR_SYNC_CHUNK,
+                            profile = profile,
+                            extra = JSONObject().apply {
+                                put("avatarHash", myHash)
+                                put("index", idx)
+                                put("data", encoded)
+                            }
+                        )
+                        if (ok) break
+                        if (a < attempts) delay(300L * a)
+                    }
+                    if (!ok) return@launch
+                    if (isRelayRoute) delay(80L)
+                }
+
+                val endOk = sendPrivateOrSigned(
+                    host = target.first,
+                    port = target.second,
+                    targetDeviceId = peerDeviceId,
+                    targetPublicKey = target.third,
+                    type = SignalType.AVATAR_SYNC_END,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("avatarHash", myHash)
+                        put("listenPort", localPort)
+                    }
+                )
+                if (endOk) {
+                    syncedAvatarHashByPeer[peerDeviceId] = myHash
+                }
+            } catch (_: Exception) {
+            } finally {
+                activeAvatarPushPeers.remove(peerDeviceId)
+            }
+        }
     }
 
     // =========================================================================
@@ -1688,8 +1844,24 @@ class LocalNetworkSignaling(
             }
 
             val effectivePort = if (remoteHost == RELAY_HOST) 0 else senderPort
-            if (existingFriend != null && (effectivePort > 0 || (remoteHost == RELAY_HOST && existingFriend.lastHostAddress.isNullOrBlank()))) {
-                repository.updateFriendEndpoint(senderDeviceId, remoteHost, effectivePort)
+            if (existingFriend != null) {
+                AvatarStore.registerPeerUsername(senderDeviceId, existingFriend.username)
+                if (effectivePort > 0 || (remoteHost == RELAY_HOST && existingFriend.lastHostAddress.isNullOrBlank())) {
+                    repository.updateFriendEndpoint(senderDeviceId, remoteHost, effectivePort)
+                }
+                // Any verified signed packet from a known friend proves they are online right now!
+                if (type != SignalType.HELLO && type != SignalType.HELLO_ACK &&
+                    type != SignalType.PAIR_HANDSHAKE && type != SignalType.PAIR_HANDSHAKE_ACK
+                ) {
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = existingFriend.username,
+                        publicKey = existingFriend.publicKeyBase64.ifBlank { senderPublicKey },
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true
+                    )
+                }
             }
 
             when (type) {
@@ -1701,18 +1873,32 @@ class LocalNetworkSignaling(
                     val peerAppVersion = payload.optString("appVersion", "")
                     val peerAppVersionCode = payload.optInt("appVersionCode", 0)
                     val peerGithubRepo = payload.optString("githubRepo", "")
+                    val peerAvatarHash = payload.optString("avatarHash", "")
                     if (peerPublic || existingFriend != null) {
                         recordDiscoveredPeer(
                             deviceId = senderDeviceId,
                             username = senderUsername,
                             publicKey = senderPublicKey,
                             host = remoteHost,
-                            port = senderPort,
+                            port = effectivePort,
                             publicDiscoverable = peerPublic,
                             pairCode = peerCode,
                             appVersion = peerAppVersion,
                             appVersionCode = peerAppVersionCode,
                             githubRepoSlug = peerGithubRepo
+                        )
+                    }
+                    if (existingFriend != null && peerAvatarHash.isNotBlank() &&
+                        AvatarStore.getPeerAvatarHash(context, senderDeviceId) != peerAvatarHash
+                    ) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.AVATAR_REQUEST,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("listenPort", localPort) }
                         )
                     }
                     val mySettings = repository.settingsFlow.first()
@@ -1730,6 +1916,7 @@ class LocalNetworkSignaling(
                                 put("appVersion", BuildConfig.VERSION_NAME)
                                 put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
                                 put("githubRepo", myRepoSlug)
+                                put("avatarHash", AvatarStore.getMyAvatarHash(context))
                             },
                             targetDeviceId = senderDeviceId
                         )
@@ -1742,18 +1929,32 @@ class LocalNetworkSignaling(
                     val peerAppVersion = payload.optString("appVersion", "")
                     val peerAppVersionCode = payload.optInt("appVersionCode", 0)
                     val peerGithubRepo = payload.optString("githubRepo", "")
+                    val peerAvatarHash = payload.optString("avatarHash", "")
                     if (peerPublic || existingFriend != null) {
                         recordDiscoveredPeer(
                             deviceId = senderDeviceId,
                             username = senderUsername,
                             publicKey = senderPublicKey,
                             host = remoteHost,
-                            port = senderPort,
+                            port = effectivePort,
                             publicDiscoverable = peerPublic,
                             pairCode = peerCode,
                             appVersion = peerAppVersion,
                             appVersionCode = peerAppVersionCode,
                             githubRepoSlug = peerGithubRepo
+                        )
+                    }
+                    if (existingFriend != null && peerAvatarHash.isNotBlank() &&
+                        AvatarStore.getPeerAvatarHash(context, senderDeviceId) != peerAvatarHash
+                    ) {
+                        sendPrivateOrSigned(
+                            host = remoteHost,
+                            port = effectivePort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
+                            type = SignalType.AVATAR_REQUEST,
+                            profile = myProfile,
+                            extra = JSONObject().apply { put("listenPort", localPort) }
                         )
                     }
                 }
@@ -2005,10 +2206,10 @@ class LocalNetworkSignaling(
                     }
                     _typingPeers.update { it - senderDeviceId }
 
-                    if (senderPort > 0) {
+                    if (senderPort > 0 || remoteHost == RELAY_HOST) {
                         sendPrivateOrSigned(
                             host = remoteHost,
-                            port = senderPort,
+                            port = effectivePort,
                             targetDeviceId = senderDeviceId,
                             targetPublicKey = senderPublicKey,
                             type = SignalType.CHAT_DELIVERED,
@@ -2308,6 +2509,51 @@ class LocalNetworkSignaling(
                     val endedBy = payload.optString("senderUsername", existingFriend?.username ?: senderUsername)
                     _remoteCallEnded.tryEmit(payload.optString("callId") to "ENDED|$endedBy")
                 }
+
+                SignalType.AVATAR_REQUEST -> {
+                    if (existingFriend != null) {
+                        syncMyAvatarToPeer(senderDeviceId, force = true)
+                    }
+                }
+
+                SignalType.AVATAR_SYNC_START -> {
+                    if (existingFriend == null) return
+                    val hash = payload.optString("avatarHash", "")
+                    val total = payload.optInt("totalChunks", 1).coerceIn(1, 256)
+                    if (hash.isNotBlank() && AvatarStore.getPeerAvatarHash(context, senderDeviceId) == hash) {
+                        return
+                    }
+                    incomingAvatarBuffers[senderDeviceId] = IncomingAvatarBuffer(
+                        peerDeviceId = senderDeviceId,
+                        avatarHash = hash,
+                        totalChunks = total
+                    )
+                }
+
+                SignalType.AVATAR_SYNC_CHUNK -> {
+                    val buf = incomingAvatarBuffers[senderDeviceId] ?: return
+                    val hash = payload.optString("avatarHash", "")
+                    if (buf.avatarHash.isNotBlank() && hash != buf.avatarHash) return
+                    val idx = payload.optInt("index", -1)
+                    if (idx !in 0 until buf.totalChunks) return
+                    val data = Base64.decode(payload.optString("data", ""), Base64.NO_WRAP)
+                    buf.chunks[idx] = data
+                }
+
+                SignalType.AVATAR_SYNC_END -> {
+                    val buf = incomingAvatarBuffers.remove(senderDeviceId) ?: return
+                    if (buf.chunks.size < buf.totalChunks) return
+                    val out = ByteArrayOutputStream()
+                    for (i in 0 until buf.totalChunks) {
+                        buf.chunks[i]?.let { out.write(it) }
+                    }
+                    AvatarStore.savePeerAvatarBytes(
+                        context = context,
+                        peerDeviceId = senderDeviceId,
+                        expectedHash = buf.avatarHash,
+                        bytes = out.toByteArray()
+                    )
+                }
             }
         } catch (e: Exception) {
             Log.d(TAG, "Failed to process incoming packet: ${e.message}")
@@ -2329,6 +2575,7 @@ class LocalNetworkSignaling(
         val isRelay = host == RELAY_HOST
         if (!isRelay && port <= 0) return
         val now = System.currentTimeMillis()
+        AvatarStore.registerPeerUsername(deviceId, username)
         _discoveredPeers.update { current ->
             val prev = current[deviceId]
             // Prefer keeping a fresh direct LAN IP over a relay route when both are available
@@ -2348,7 +2595,8 @@ class LocalNetworkSignaling(
                 githubRepoSlug = githubRepoSlug.ifBlank { prev?.githubRepoSlug.orEmpty() }
             ))
         }
-        // Immediately flush any queued offline messages, media/files, or missed calls to this peer!
+        // Immediately flush any queued offline messages, media/files, missed calls, and profile photo to this peer!
         flushPendingForPeer(deviceId)
+        syncMyAvatarToPeer(deviceId)
     }
 }
