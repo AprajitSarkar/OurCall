@@ -436,6 +436,7 @@ private fun OngoingCompactIslandContent(
         // Right side of camera cutout: live tabular call duration timer
         val timerLabel = when (callState.phase) {
             CallPhase.CONNECTED -> formatIslandDuration(callState.elapsedSeconds)
+            CallPhase.RECONNECTING -> "${callState.reconnectSecondsRemaining}s"
             CallPhase.OUTGOING_RINGING -> "Ring"
             else -> "Sync"
         }
@@ -446,7 +447,7 @@ private fun OngoingCompactIslandContent(
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 12.sp
             ),
-            color = OnlinePulseGreen,
+            color = if (callState.phase == CallPhase.RECONNECTING) Color(0xFFF59E0B) else OnlinePulseGreen,
             maxLines = 1
         )
     }
@@ -481,13 +482,13 @@ private fun OngoingExpandedIslandContent(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (callState.phase == CallPhase.CONNECTED) {
-                        formatIslandDuration(callState.elapsedSeconds)
-                    } else {
-                        "Connecting…"
+                    text = when (callState.phase) {
+                        CallPhase.CONNECTED -> formatIslandDuration(callState.elapsedSeconds)
+                        CallPhase.RECONNECTING -> "Reconnecting… ${callState.reconnectSecondsRemaining}s"
+                        else -> "Connecting…"
                     },
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                    color = OnlinePulseGreen
+                    color = if (callState.phase == CallPhase.RECONNECTING) Color(0xFFF59E0B) else OnlinePulseGreen
                 )
             }
             LiveIslandVoiceBars()

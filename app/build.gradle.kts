@@ -16,8 +16,15 @@ android {
     applicationId = "com.aistudio.pulsecall.vkpqrm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val ciBuildNumber = (findProperty("OURCALL_BUILD_NUMBER") as? String)?.toIntOrNull() ?: 1
+    val ciGithubRepo = (findProperty("OURCALL_GITHUB_REPO") as? String)?.trim().orEmpty()
+    val ciBuildSha = (findProperty("OURCALL_BUILD_SHA") as? String)?.trim().orEmpty().ifBlank { "local" }
+    versionCode = ciBuildNumber
+    versionName = if (ciBuildNumber > 1) "1.0.$ciBuildNumber" else "1.0"
+
+    buildConfigField("String", "GITHUB_REPO", "\"$ciGithubRepo\"")
+    buildConfigField("int", "OURCALL_BUILD_NUMBER", "$ciBuildNumber")
+    buildConfigField("String", "OURCALL_BUILD_SHA", "\"$ciBuildSha\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -91,6 +98,7 @@ dependencies {
   implementation(libs.androidx.camera.core)
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
+  implementation(libs.androidx.camera.video)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)

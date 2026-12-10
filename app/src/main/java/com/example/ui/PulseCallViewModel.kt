@@ -7,6 +7,9 @@ import com.example.PulseCallApp
 import com.example.call.ActiveCallUiState
 import com.example.call.CallSessionCoordinator
 import com.example.data.PulseCallRepository
+import com.example.data.local.ActiveCallRecoverySnapshot
+import com.example.data.local.AppBackgroundStyle
+import com.example.data.local.AppThemePreset
 import com.example.data.local.CallRecordEntity
 import com.example.data.local.CallType
 import com.example.data.local.ChatMessageEntity
@@ -26,6 +29,10 @@ import com.example.p2p.InviteKind
 import com.example.p2p.LocalNetworkSignaling
 import com.example.p2p.PairingCodec
 import com.example.p2p.ServerlessInvitePayload
+import com.example.update.GitHubReleaseInfo
+import com.example.update.GitHubUpdateManager
+import com.example.update.UpdateUiState
+import android.content.Context
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,7 +57,8 @@ data class InviteSessionUiState(
 class PulseCallViewModel(
     private val repository: PulseCallRepository,
     private val localSignaling: LocalNetworkSignaling,
-    val callCoordinator: CallSessionCoordinator
+    val callCoordinator: CallSessionCoordinator,
+    private val updateManager: GitHubUpdateManager
 ) : ViewModel() {
 
     val profile: StateFlow<LocalProfileEntity?> = repository.profileFlow
@@ -71,6 +79,9 @@ class PulseCallViewModel(
     val settings: StateFlow<UserSettings> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
 
+    val activeCallRecovery: StateFlow<ActiveCallRecoverySnapshot?> = repository.activeCallRecoveryFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
     val discoveredPeers: StateFlow<Map<String, DiscoveredPeer>> = localSignaling.discoveredPeers
     val isLocalDiscoveryActive: StateFlow<Boolean> = localSignaling.isLocalActive
     val incomingFriendRequests: StateFlow<List<IncomingFriendRequest>> = localSignaling.incomingFriendRequests
@@ -79,6 +90,7 @@ class PulseCallViewModel(
     val myPairCode: StateFlow<String> = localSignaling.myPairCode
     val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
+    val updateState: StateFlow<UpdateUiState> = updateManager.state
 
     private val _myPairQrUri = MutableStateFlow("")
     val myPairQrUri: StateFlow<String> = _myPairQrUri.asStateFlow()
@@ -179,6 +191,28 @@ class PulseCallViewModel(
         callCoordinator.startDirectFriendCall(friend, callType)
     }
 
+    fun rejoinRecoveredCall(snapshot: ActiveCallRecoverySnapshot) {
+        callCoordinator.rejoinCallFromRecovery(snapshot)
+    }
+
+    fun declineRecoveredCall(snapshot: ActiveCallRecoverySnapshot) {
+        callCoordinator.declineCallRecovery(snapshot)
+    }
+
+    fun deleteCallRecords(callIds: List<String>) {
+        viewModelScope.launch {
+            repository.deleteCallRecordsByIds(callIds)
+            _snackbarMessages.tryEmit("Deleted ${callIds.size} call log(s)")
+        }
+    }
+
+    fun deleteChatMessages(messageIds: List<String>) {
+        viewModelScope.launch {
+            repository.deleteChatMessagesByIds(messageIds)
+            _snackbarMessages.tryEmit("Deleted ${messageIds.size} message(s)")
+        }
+    }
+
     fun triggerRecoveryScan() {
         localSignaling.triggerRecoveryScan()
     }
@@ -269,7 +303,18 @@ class PulseCallViewModel(
 
     fun processScannedOrPastedCode(rawCode: String) {
         val trimmed = rawCode.trim()
-        // 1. Signed OurCall Pair QR URI (ourcall://pair?d=...)
+        // 1. Signed OurCall Room QR URI (ourcall://room?d=...)
+        if (trimmed.startsWith(PairingCodec.ROOM_URI_PREFIX, ignoreCase = true)) {
+            val roomPayload = PairingCodec.decodeAndVerifyRoomUri(trimmed)
+            if (roomPayload != null) {
+                localSignaling.joinRoomByQrPayload(roomPayload)
+                return
+            } else {
+                _snackbarMessages.tryEmit("Invalid or tampered OurCall Room QR code.")
+                return
+            }
+        }
+        // 2. Signed OurCall Pair QR URI (ourcall://pair?d=...)
         if (trimmed.startsWith(PairingCodec.PAIR_URI_PREFIX, ignoreCase = true)) {
             val pairPayload = PairingCodec.decodeAndVerifyPairUri(trimmed)
             if (pairPayload != null) {
@@ -280,7 +325,7 @@ class PulseCallViewModel(
                 return
             }
         }
-        // 2. Direct 5-digit pairing code
+        // 3. Direct 5-digit pairing code
         if (trimmed.matches(Regex("^\\d{5}$"))) {
             localSignaling.pairByFiveDigitCode(trimmed)
             return
@@ -382,6 +427,18 @@ class PulseCallViewModel(
         viewModelScope.launch { repository.setThemeMode(mode) }
     }
 
+    fun setThemePreset(preset: AppThemePreset) {
+        viewModelScope.launch { repository.setThemePreset(preset) }
+    }
+
+    fun setBackgroundStyle(style: AppBackgroundStyle) {
+        viewModelScope.launch { repository.setBackgroundStyle(style) }
+    }
+
+    fun setSurfaceTransparency(alpha: Float) {
+        viewModelScope.launch { repository.setSurfaceTransparency(alpha) }
+    }
+
     fun setVideoQualityPreset(preset: VideoQualityPreset) {
         viewModelScope.launch { repository.setVideoQualityPreset(preset) }
     }
@@ -406,6 +463,48 @@ class PulseCallViewModel(
         viewModelScope.launch { repository.setAdaptiveBitrateEnabled(enabled) }
     }
 
+    // --- GitHub Release Auto-Update Detection ---
+
+    fun setGithubRepoSlug(rawSlug: String) {
+        val clean = GitHubUpdateManager.normalizeRepoSlug(rawSlug)
+        viewModelScope.launch {
+            repository.setGithubRepoSlug(clean)
+            if (clean.isNotBlank()) {
+                _snackbarMessages.tryEmit("Linked GitHub repo: $clean")
+                updateManager.checkNow { msg -> _snackbarMessages.tryEmit(msg) }
+            } else {
+                _snackbarMessages.tryEmit("Unlinked GitHub repository")
+            }
+        }
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoCheckUpdates(enabled) }
+    }
+
+    fun checkForUpdatesNow() {
+        updateManager.checkNow { msg -> _snackbarMessages.tryEmit(msg) }
+    }
+
+    fun openUpdateScreen() {
+        updateManager.openUpdateScreen()
+    }
+
+    fun dismissUpdatePrompt() {
+        updateManager.dismissPromptForNow()
+    }
+
+    fun skipAvailableUpdate() {
+        updateManager.skipCurrentUpdate()
+    }
+
+    fun launchExternalGitHubUpdate(context: Context, release: GitHubReleaseInfo) {
+        val opened = updateManager.openExternalReleaseUrl(context, release)
+        if (!opened) {
+            _snackbarMessages.tryEmit("Unable to open GitHub release link in browser")
+        }
+    }
+
     companion object {
         fun factory(app: PulseCallApp): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -413,7 +512,8 @@ class PulseCallViewModel(
                 return PulseCallViewModel(
                     repository = app.repository,
                     localSignaling = app.localSignaling,
-                    callCoordinator = app.callCoordinator
+                    callCoordinator = app.callCoordinator,
+                    updateManager = app.updateManager
                 ) as T
             }
         }

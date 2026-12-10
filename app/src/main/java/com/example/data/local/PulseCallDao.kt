@@ -66,6 +66,9 @@ interface PulseCallDao {
     @Query("DELETE FROM call_records WHERE friendDeviceId = :friendDeviceId")
     suspend fun deleteCallsForFriend(friendDeviceId: String)
 
+    @Query("DELETE FROM call_records WHERE callId IN (:callIds)")
+    suspend fun deleteCallRecordsByIds(callIds: List<String>)
+
     // --- P2P Chat Messages ---
     @Query("SELECT * FROM chat_messages WHERE peerDeviceId = :peerDeviceId ORDER BY createdAt ASC")
     fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>>
@@ -115,6 +118,9 @@ interface PulseCallDao {
 
     @Query("DELETE FROM chat_messages WHERE messageId = :messageId")
     suspend fun deleteChatMessage(messageId: String)
+
+    @Query("DELETE FROM chat_messages WHERE messageId IN (:messageIds)")
+    suspend fun deleteChatMessagesByIds(messageIds: List<String>)
 
     @Query("DELETE FROM chat_messages WHERE peerDeviceId = :peerDeviceId")
     suspend fun deleteChatMessagesForPeer(peerDeviceId: String)

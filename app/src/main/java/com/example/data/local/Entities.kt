@@ -64,7 +64,8 @@ data class FriendEntity(
     val lastPort: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
     val lastSeenAt: Long = System.currentTimeMillis(),
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    val pairingSource: String = ""
 )
 
 /**
@@ -108,7 +109,8 @@ data class ChatMessageEntity(
     val isUnread: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val callType: String? = null,
-    val callEndAt: Long = 0L
+    val callEndAt: Long = 0L,
+    val isVoiceNote: Boolean = false
 )
 
 data class PeerUnreadCount(

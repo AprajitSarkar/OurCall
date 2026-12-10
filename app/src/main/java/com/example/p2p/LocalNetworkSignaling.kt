@@ -16,8 +16,10 @@ import com.example.data.local.ChatDeliveryStatus
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatMessageType
 import com.example.data.local.LocalProfileEntity
+import com.example.diagnostics.AppDiagnosticsLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -37,6 +39,8 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -45,12 +49,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
- * 100% Serverless Local Wi-Fi / Hotspot Peer Discovery & Direct Signed TCP Signaling:
- * - mDNS (_ourcall._tcp. / _pulsecall._tcp.) discovery & presence
- * - Mutual 5-digit pairing code & signed QR pairing handshake
- * - Multi-participant LAN Call Room lobbies
- * - Cryptographically signed P2P Chat, live typing status, chunked media/voice/file transfers
- * - Encrypted same-device reinstall recovery & WebRTC LAN call signaling
+ * 100% Serverless & Offline-Capable Local Network Peer Discovery & Per-Peer E2EE TCP Signaling:
+ * - Dual discovery: Android mDNS (_pulsecall._tcp.) + Offline LAN UDP Broadcast Beacon (port 45991)
+ *   so same-Wi-Fi / hotspot devices find each other instantly with ZERO internet required.
+ * - Per-connection E2EE isolation: private non-handshake peer traffic is wrapped in
+ *   SignalType.ENCRYPTED_ENVELOPE (ECDH P-256 -> AES-256-GCM with AAD `senderId|targetId|envelopeId`
+ *   + ECDSA-SHA256 signature verified against pinned friend public keys).
+ * - Mutual 5-digit pairing code, signed QR pairing, & Room QR lobbies.
+ * - Direct P2P chat, live typing, chunked per-peer isolated media/voice/file transfers, & WebRTC signaling.
  */
 class LocalNetworkSignaling(
     private val context: Context,
@@ -59,8 +65,25 @@ class LocalNetworkSignaling(
     companion object {
         private const val TAG = "LocalNetSignaling"
         private const val SERVICE_TYPE = "_pulsecall._tcp."
+        private const val UDP_DISCOVERY_PORT = 45991
         private const val SOCKET_TIMEOUT_MS = 6000
-        private const val MEDIA_CHUNK_BYTES = 48 * 1024 // 48 KB raw bytes per signed chunk
+        private const val MEDIA_CHUNK_BYTES = 48 * 1024
+        private const val PEER_STALE_TIMEOUT_MS = 22_000L
+
+        private val PRIVATE_ENCRYPTED_TYPES = setOf(
+            SignalType.CALL_OFFER,
+            SignalType.CALL_ANSWER,
+            SignalType.CALL_ICE,
+            SignalType.CALL_REJECT,
+            SignalType.CALL_END,
+            SignalType.TYPING_STATUS,
+            SignalType.CHAT_TEXT,
+            SignalType.CHAT_DELIVERED,
+            SignalType.CHAT_MEDIA_START,
+            SignalType.CHAT_MEDIA_CHUNK,
+            SignalType.CHAT_MEDIA_END,
+            SignalType.CHAT_MEDIA_CANCEL
+        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -71,6 +94,10 @@ class LocalNetworkSignaling(
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var serverSocket: ServerSocket? = null
+    private var udpSocket: DatagramSocket? = null
+    private var udpListenerJob: Job? = null
+    private var udpBroadcastJob: Job? = null
+
     var localPort: Int = 0
         private set
     private var isRunning = false
@@ -101,6 +128,7 @@ class LocalNetworkSignaling(
     private val _remoteIceCandidates = MutableSharedFlow<Triple<String, String, Int>>(extraBufferCapacity = 64)
     val remoteIceCandidates: SharedFlow<Triple<String, String, Int>> = _remoteIceCandidates.asSharedFlow()
 
+    // Pair(callId, "REASON|senderUsername")
     private val _remoteCallEnded = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
     val remoteCallEnded: SharedFlow<Pair<String, String>> = _remoteCallEnded.asSharedFlow()
 
@@ -131,6 +159,7 @@ class LocalNetworkSignaling(
         val totalChunks: Int,
         val durationSeconds: Long,
         val isViewOnce: Boolean,
+        val isVoiceNote: Boolean,
         val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
     )
 
@@ -165,7 +194,7 @@ class LocalNetworkSignaling(
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val settings = repository.settingsFlow.first()
-            startServerAndNsd(profile, settings.publicDiscoverable)
+            startServerAndDiscovery(profile, settings.publicDiscoverable)
         }
     }
 
@@ -174,10 +203,11 @@ class LocalNetworkSignaling(
             val profile = repository.getProfileOnce() ?: return@launch
             val settings = repository.settingsFlow.first()
             if (!isRunning) {
-                startServerAndNsd(profile, settings.publicDiscoverable)
+                startServerAndDiscovery(profile, settings.publicDiscoverable)
             } else {
                 unregisterNsd()
                 registerNsdService(profile, settings.publicDiscoverable)
+                sendSingleUdpBeacon(profile, settings.publicDiscoverable)
             }
         }
     }
@@ -188,6 +218,13 @@ class LocalNetworkSignaling(
         _isLocalActive.value = false
         unregisterNsd()
         stopNsdDiscovery()
+        udpListenerJob?.cancel()
+        udpBroadcastJob?.cancel()
+        try {
+            udpSocket?.close()
+        } catch (_: Exception) {
+        }
+        udpSocket = null
         try {
             serverSocket?.close()
         } catch (_: Exception) {
@@ -199,7 +236,7 @@ class LocalNetworkSignaling(
         }
     }
 
-    private fun startServerAndNsd(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
+    private fun startServerAndDiscovery(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
         try {
             multicastLock = wifiManager?.createMulticastLock("ourcall_mdns")?.apply {
                 setReferenceCounted(true)
@@ -224,12 +261,137 @@ class LocalNetworkSignaling(
 
             registerNsdService(profile, publicDiscoverable)
             startNsdDiscovery(profile)
+            startOfflineUdpDiscovery(profile)
             pingKnownFriends(profile)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start local signaling", e)
+            AppDiagnosticsLogger.logError("LocalNetwork", "Failed starting LAN signaling server", e)
             _isLocalActive.value = false
         }
     }
+
+    // =========================================================================
+    // 100% OFFLINE SAME-NETWORK UDP BROADCAST DISCOVERY (ZERO INTERNET REQUIRED)
+    // =========================================================================
+
+    private fun startOfflineUdpDiscovery(myProfile: LocalProfileEntity) {
+        udpListenerJob?.cancel()
+        udpBroadcastJob?.cancel()
+
+        udpListenerJob = scope.launch {
+            try {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(UDP_DISCOVERY_PORT))
+                }
+                udpSocket = sock
+                val buffer = ByteArray(4096)
+                while (isRunning && !sock.isClosed) {
+                    try {
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        sock.receive(packet)
+                        val senderIp = packet.address?.hostAddress ?: continue
+                        val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                        handleIncomingUdpBeacon(raw, senderIp)
+                    } catch (e: Exception) {
+                        if (isRunning) delay(300L)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "UDP discovery listener bind failed: ${e.message}")
+            }
+        }
+
+        udpBroadcastJob = scope.launch {
+            while (isRunning) {
+                try {
+                    val latestProfile = repository.getProfileOnce() ?: myProfile
+                    val settings = repository.settingsFlow.first()
+                    sendSingleUdpBeacon(latestProfile, settings.publicDiscoverable)
+
+                    // Prune stale LAN peers that haven't been heard from in 22s
+                    val now = System.currentTimeMillis()
+                    _discoveredPeers.update { current ->
+                        current.filterValues { now - it.lastSeenAt <= PEER_STALE_TIMEOUT_MS }
+                    }
+                } catch (_: Exception) {
+                }
+                delay(2500L)
+            }
+        }
+    }
+
+    private fun sendSingleUdpBeacon(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
+        if (localPort <= 0) return
+        try {
+            val pairCode = _myPairCode.value
+            val canonical = "OURCALL_BEACON|${profile.deviceId}|${profile.username}|$localPort|$publicDiscoverable|$pairCode"
+            val sig = CryptoManager.signPayload(profile.privateKeyBase64, canonical)
+            val json = JSONObject().apply {
+                put("v", 1)
+                put("deviceId", profile.deviceId)
+                put("username", profile.username)
+                put("publicKey", profile.publicKeyBase64)
+                put("tcpPort", localPort)
+                put("publicDiscoverable", publicDiscoverable)
+                put("pairCode", pairCode)
+                put("sig", sig)
+            }.toString()
+            val bytes = json.toByteArray(Charsets.UTF_8)
+            val targets = PairingCodec.getAllBroadcastAddresses()
+            DatagramSocket().use { sender ->
+                sender.broadcast = true
+                targets.forEach { addr ->
+                    runCatching {
+                        sender.send(DatagramPacket(bytes, bytes.size, addr, UDP_DISCOVERY_PORT))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private suspend fun handleIncomingUdpBeacon(raw: String, remoteIp: String) {
+        try {
+            val obj = JSONObject(raw)
+            if (obj.optInt("v", 0) != 1) return
+            val senderDeviceId = obj.getString("deviceId")
+            val myProfile = repository.getProfileOnce() ?: return
+            if (senderDeviceId == myProfile.deviceId) return
+
+            val senderUsername = obj.getString("username")
+            val senderPublicKey = obj.getString("publicKey")
+            val senderTcpPort = obj.getInt("tcpPort")
+            val peerPublic = obj.optBoolean("publicDiscoverable", true)
+            val peerCode = obj.optString("pairCode", "")
+            val sig = obj.getString("sig")
+
+            val canonical = "OURCALL_BEACON|$senderDeviceId|$senderUsername|$senderTcpPort|$peerPublic|$peerCode"
+            if (!CryptoManager.verifySignature(senderPublicKey, canonical, sig)) return
+
+            val existingFriend = repository.getFriendByDeviceId(senderDeviceId)
+            if (existingFriend != null && senderTcpPort > 0) {
+                repository.updateFriendEndpoint(senderDeviceId, remoteIp, senderTcpPort)
+            }
+            if (peerPublic || existingFriend != null) {
+                recordDiscoveredPeer(
+                    deviceId = senderDeviceId,
+                    username = senderUsername,
+                    publicKey = senderPublicKey,
+                    host = remoteIp,
+                    port = senderTcpPort,
+                    publicDiscoverable = peerPublic,
+                    pairCode = peerCode
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // =========================================================================
+    // mDNS / NSD SERVICE REGISTRATION & DISCOVERY
+    // =========================================================================
 
     private fun registerNsdService(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
         val manager = nsdManager ?: return
@@ -424,7 +586,8 @@ class LocalNetworkSignaling(
                     username = match.username,
                     peerPublicKeyBase64 = match.publicKeyBase64,
                     hostAddress = match.hostAddress,
-                    port = match.port
+                    port = match.port,
+                    pairingSource = "Code paired by you"
                 )
                 _toastEvents.tryEmit("Paired mutually with ${match.username}!")
             } else {
@@ -445,7 +608,8 @@ class LocalNetworkSignaling(
                 username = payload.username,
                 peerPublicKeyBase64 = payload.publicKeyBase64,
                 hostAddress = payload.hostAddress,
-                port = payload.port
+                port = payload.port,
+                pairingSource = "Scanned by you"
             )
             if (payload.hostAddress.isNotBlank() && payload.port > 0) {
                 sendSignedEnvelope(
@@ -464,27 +628,39 @@ class LocalNetworkSignaling(
     }
 
     // =========================================================================
-    // MULTI-USER CALL ROOMS (LAN LOBBY)
+    // MULTI-USER CALL ROOMS (LAN LOBBY WITH INSTANT ROOM CODE + ROOM QR)
     // =========================================================================
 
     fun createRoom() {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val code = PairingCodec.generateFiveDigitCode("room-${System.nanoTime()}")
+            val localIp = PairingCodec.getLocalIpv4Address()
+            val port = localPort.takeIf { it > 0 } ?: 41414
+            val qrUri = PairingCodec.encodeSignedRoomUri(
+                roomCode = code,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                hostPublicKeyBase64 = profile.publicKeyBase64,
+                privateKeyBase64 = profile.privateKeyBase64,
+                hostAddress = localIp,
+                hostPort = port
+            )
             val me = RoomParticipant(
                 deviceId = profile.deviceId,
                 username = profile.username,
                 publicKeyBase64 = profile.publicKeyBase64,
-                hostAddress = PairingCodec.getLocalIpv4Address(),
-                port = localPort
+                hostAddress = localIp,
+                port = port
             )
             _activeRoom.value = ActiveRoomLobby(
                 roomCode = code,
                 hostDeviceId = profile.deviceId,
                 hostUsername = profile.username,
-                participants = listOf(me)
+                participants = listOf(me),
+                roomQrUri = qrUri
             )
-            _toastEvents.tryEmit("Room $code created — share this code with friends to join")
+            _toastEvents.tryEmit("Room $code created — share code or tap QR to enlarge")
         }
     }
 
@@ -496,24 +672,36 @@ class LocalNetworkSignaling(
         }
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
+            val localIp = PairingCodec.getLocalIpv4Address()
+            val port = localPort.takeIf { it > 0 } ?: 41414
+            val qrUri = PairingCodec.encodeSignedRoomUri(
+                roomCode = clean,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                hostPublicKeyBase64 = profile.publicKeyBase64,
+                privateKeyBase64 = profile.privateKeyBase64,
+                hostAddress = localIp,
+                hostPort = port
+            )
             val me = RoomParticipant(
                 deviceId = profile.deviceId,
                 username = profile.username,
                 publicKeyBase64 = profile.publicKeyBase64,
-                hostAddress = PairingCodec.getLocalIpv4Address(),
-                port = localPort
+                hostAddress = localIp,
+                port = port
             )
             _activeRoom.value = ActiveRoomLobby(
                 roomCode = clean,
                 hostDeviceId = "",
                 hostUsername = "Room $clean",
-                participants = listOf(me)
+                participants = listOf(me),
+                roomQrUri = qrUri
             )
             val targets = collectReachableEndpoints()
-            targets.forEach { (host, port) ->
+            targets.forEach { (host, targetPort) ->
                 sendSignedEnvelope(
                     host = host,
-                    port = port,
+                    port = targetPort,
                     type = SignalType.ROOM_JOIN,
                     profile = profile,
                     extra = JSONObject().apply {
@@ -523,6 +711,68 @@ class LocalNetworkSignaling(
                 )
             }
             _toastEvents.tryEmit("Joined Room $clean — discovering live participants…")
+        }
+    }
+
+    fun joinRoomByQrPayload(payload: RoomQrPayload) {
+        scope.launch {
+            val profile = repository.getProfileOnce() ?: return@launch
+            val localIp = PairingCodec.getLocalIpv4Address()
+            val port = localPort.takeIf { it > 0 } ?: 41414
+            val me = RoomParticipant(
+                deviceId = profile.deviceId,
+                username = profile.username,
+                publicKeyBase64 = profile.publicKeyBase64,
+                hostAddress = localIp,
+                port = port
+            )
+            val hostParticipant = if (payload.hostDeviceId != profile.deviceId) {
+                repository.upsertFriend(
+                    friendDeviceId = payload.hostDeviceId,
+                    username = payload.hostUsername,
+                    peerPublicKeyBase64 = payload.hostPublicKeyBase64,
+                    hostAddress = payload.hostAddress,
+                    port = payload.hostPort,
+                    pairingSource = "Joined Room"
+                )
+                RoomParticipant(
+                    deviceId = payload.hostDeviceId,
+                    username = payload.hostUsername,
+                    publicKeyBase64 = payload.hostPublicKeyBase64,
+                    hostAddress = payload.hostAddress,
+                    port = payload.hostPort
+                )
+            } else null
+
+            val qrUri = PairingCodec.encodeSignedRoomUri(
+                roomCode = payload.roomCode,
+                hostDeviceId = profile.deviceId,
+                hostUsername = profile.username,
+                hostPublicKeyBase64 = profile.publicKeyBase64,
+                privateKeyBase64 = profile.privateKeyBase64,
+                hostAddress = localIp,
+                hostPort = port
+            )
+            _activeRoom.value = ActiveRoomLobby(
+                roomCode = payload.roomCode,
+                hostDeviceId = payload.hostDeviceId,
+                hostUsername = payload.hostUsername,
+                participants = listOfNotNull(me, hostParticipant),
+                roomQrUri = qrUri
+            )
+            if (payload.hostAddress.isNotBlank() && payload.hostPort > 0 && payload.hostDeviceId != profile.deviceId) {
+                sendSignedEnvelope(
+                    host = payload.hostAddress,
+                    port = payload.hostPort,
+                    type = SignalType.ROOM_JOIN,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("roomCode", payload.roomCode)
+                        put("listenPort", localPort)
+                    }
+                )
+            }
+            _toastEvents.tryEmit("Joined Room ${payload.roomCode} via QR!")
         }
     }
 
@@ -560,12 +810,13 @@ class LocalNetworkSignaling(
     // P2P CHAT: TYPING, TEXT, VOICE NOTES, MEDIA & CHUNKED FILE TRANSFERS
     // =========================================================================
 
-    private suspend fun resolveEndpointForPeer(peerDeviceId: String): Pair<String, Int>? {
-        val live = _discoveredPeers.value[peerDeviceId]
-        if (live != null && live.port > 0) return live.hostAddress to live.port
+    private suspend fun resolvePeerTarget(peerDeviceId: String): Triple<String, Int, String>? {
         val friend = repository.getFriendByDeviceId(peerDeviceId)
+        val live = _discoveredPeers.value[peerDeviceId]
+        val pubKey = friend?.publicKeyBase64?.takeIf { it.isNotBlank() } ?: live?.publicKeyBase64.orEmpty()
+        if (live != null && live.port > 0) return Triple(live.hostAddress, live.port, pubKey)
         if (friend != null && !friend.lastHostAddress.isNullOrBlank() && friend.lastPort > 0) {
-            return friend.lastHostAddress to friend.lastPort
+            return Triple(friend.lastHostAddress, friend.lastPort, pubKey)
         }
         return null
     }
@@ -573,10 +824,12 @@ class LocalNetworkSignaling(
     fun sendTypingStatus(peerDeviceId: String, isTyping: Boolean) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            val (host, port) = resolveEndpointForPeer(peerDeviceId) ?: return@launch
-            sendSignedEnvelope(
+            val (host, port, peerPubKey) = resolvePeerTarget(peerDeviceId) ?: return@launch
+            sendPrivateOrSigned(
                 host = host,
                 port = port,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = peerPubKey,
                 type = SignalType.TYPING_STATUS,
                 profile = profile,
                 extra = JSONObject().apply { put("typing", isTyping) }
@@ -603,15 +856,17 @@ class LocalNetworkSignaling(
             )
             repository.saveChatMessage(entity)
 
-            val endpoint = resolveEndpointForPeer(peerDeviceId)
-            if (endpoint == null) {
+            val target = resolvePeerTarget(peerDeviceId)
+            if (target == null) {
                 repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENT)
                 return@launch
             }
 
-            val sent = sendSignedEnvelope(
-                host = endpoint.first,
-                port = endpoint.second,
+            val sent = sendPrivateOrSigned(
+                host = target.first,
+                port = target.second,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = target.third,
                 type = SignalType.CHAT_TEXT,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -634,7 +889,8 @@ class LocalNetworkSignaling(
         mimeType: String,
         caption: String = "",
         isViewOnce: Boolean = false,
-        durationSeconds: Long = 0L
+        durationSeconds: Long = 0L,
+        isVoiceNote: Boolean = (messageType == ChatMessageType.VOICE_NOTE)
     ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
@@ -655,12 +911,13 @@ class LocalNetworkSignaling(
                 isViewOnce = isViewOnce,
                 deliveryStatus = ChatDeliveryStatus.SENDING.name,
                 isUnread = false,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                isVoiceNote = isVoiceNote
             )
             repository.saveChatMessage(entity)
 
-            val endpoint = resolveEndpointForPeer(peerDeviceId)
-            if (endpoint == null) {
+            val target = resolvePeerTarget(peerDeviceId)
+            if (target == null) {
                 repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENT)
                 return@launch
             }
@@ -669,9 +926,11 @@ class LocalNetworkSignaling(
             val totalChunks = ((totalBytes + MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES).toInt().coerceAtLeast(1)
             _transferProgress.update { it + (msgId to 0.02f) }
 
-            val startOk = sendSignedEnvelope(
-                host = endpoint.first,
-                port = endpoint.second,
+            val startOk = sendPrivateOrSigned(
+                host = target.first,
+                port = target.second,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = target.third,
                 type = SignalType.CHAT_MEDIA_START,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -684,6 +943,7 @@ class LocalNetworkSignaling(
                     put("fileSize", totalBytes)
                     put("durationSeconds", durationSeconds)
                     put("isViewOnce", isViewOnce)
+                    put("isVoiceNote", isVoiceNote)
                     put("listenPort", localPort)
                 }
             )
@@ -700,9 +960,11 @@ class LocalNetworkSignaling(
                 while (true) {
                     if (cancelledTransfers.contains(msgId)) {
                         aborted = true
-                        sendSignedEnvelope(
-                            host = endpoint.first,
-                            port = endpoint.second,
+                        sendPrivateOrSigned(
+                            host = target.first,
+                            port = target.second,
+                            targetDeviceId = peerDeviceId,
+                            targetPublicKey = target.third,
                             type = SignalType.CHAT_MEDIA_CANCEL,
                             profile = profile,
                             extra = JSONObject().apply { put("messageId", msgId) }
@@ -713,9 +975,11 @@ class LocalNetworkSignaling(
                     if (read <= 0) break
                     val slice = if (read == buf.size) buf else buf.copyOf(read)
                     val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
-                    val chunkOk = sendSignedEnvelope(
-                        host = endpoint.first,
-                        port = endpoint.second,
+                    val chunkOk = sendPrivateOrSigned(
+                        host = target.first,
+                        port = target.second,
+                        targetDeviceId = peerDeviceId,
+                        targetPublicKey = target.third,
                         type = SignalType.CHAT_MEDIA_CHUNK,
                         profile = profile,
                         extra = JSONObject().apply {
@@ -740,9 +1004,11 @@ class LocalNetworkSignaling(
                 return@launch
             }
 
-            val endOk = sendSignedEnvelope(
-                host = endpoint.first,
-                port = endpoint.second,
+            val endOk = sendPrivateOrSigned(
+                host = target.first,
+                port = target.second,
+                targetDeviceId = peerDeviceId,
+                targetPublicKey = target.third,
                 type = SignalType.CHAT_MEDIA_END,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -772,7 +1038,7 @@ class LocalNetworkSignaling(
             val profile = repository.getProfileOnce() ?: return@launch
             val peers = _discoveredPeers.value.values.toList()
             if (peers.isEmpty()) {
-                _toastEvents.tryEmit("No online peers detected on local Wi-Fi yet. Ensure both phones are open on the same Wi-Fi or connect via QR.")
+                _toastEvents.tryEmit("No online peers detected on local network yet. Ensure both phones are on the same Wi-Fi/hotspot.")
                 return@launch
             }
             peers.forEach { peer ->
@@ -799,7 +1065,7 @@ class LocalNetworkSignaling(
                 extra = JSONObject().apply { put("listenPort", localPort) }
             )
             if (sent) {
-                _toastEvents.tryEmit("Friend request sent to ${peer.username}")
+                _toastEvents.tryEmit("Add request sent to ${peer.username}")
             } else {
                 _toastEvents.tryEmit("${peer.username} appears offline right now")
             }
@@ -814,7 +1080,8 @@ class LocalNetworkSignaling(
                 username = request.fromUsername,
                 peerPublicKeyBase64 = request.fromPublicKeyBase64,
                 hostAddress = request.hostAddress,
-                port = request.port
+                port = request.port,
+                pairingSource = "Local Network"
             )
             _incomingFriendRequests.update { list ->
                 list.filterNot { it.fromDeviceId == request.fromDeviceId }
@@ -851,13 +1118,18 @@ class LocalNetworkSignaling(
         port: Int,
         callId: String,
         callType: CallType,
-        offerSdp: String
+        offerSdp: String,
+        targetDeviceId: String = "",
+        targetPublicKey: String = "",
+        isRejoin: Boolean = false
     ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            sendSignedEnvelope(
+            sendPrivateOrSigned(
                 host = host,
                 port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
                 type = SignalType.CALL_OFFER,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -866,17 +1138,27 @@ class LocalNetworkSignaling(
                     put("sdp", offerSdp)
                     put("dtlsFp", CryptoManager.extractDtlsFingerprint(offerSdp))
                     put("listenPort", localPort)
+                    put("isRejoin", isRejoin)
                 }
             )
         }
     }
 
-    fun sendCallAnswer(host: String, port: Int, callId: String, answerSdp: String) {
+    fun sendCallAnswer(
+        host: String,
+        port: Int,
+        callId: String,
+        answerSdp: String,
+        targetDeviceId: String = "",
+        targetPublicKey: String = ""
+    ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            sendSignedEnvelope(
+            sendPrivateOrSigned(
                 host = host,
                 port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
                 type = SignalType.CALL_ANSWER,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -888,12 +1170,23 @@ class LocalNetworkSignaling(
         }
     }
 
-    fun sendIceCandidate(host: String, port: Int, callId: String, sdpMid: String, sdpMLineIndex: Int, candidateSdp: String) {
+    fun sendIceCandidate(
+        host: String,
+        port: Int,
+        callId: String,
+        sdpMid: String,
+        sdpMLineIndex: Int,
+        candidateSdp: String,
+        targetDeviceId: String = "",
+        targetPublicKey: String = ""
+    ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            sendSignedEnvelope(
+            sendPrivateOrSigned(
                 host = host,
                 port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
                 type = SignalType.CALL_ICE,
                 profile = profile,
                 extra = JSONObject().apply {
@@ -906,20 +1199,81 @@ class LocalNetworkSignaling(
         }
     }
 
-    fun sendCallEnd(host: String, port: Int, callId: String, rejected: Boolean = false, busy: Boolean = false) {
+    fun sendCallEnd(
+        host: String,
+        port: Int,
+        callId: String,
+        rejected: Boolean = false,
+        busy: Boolean = false,
+        targetDeviceId: String = "",
+        targetPublicKey: String = ""
+    ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
-            sendSignedEnvelope(
+            sendPrivateOrSigned(
                 host = host,
                 port = port,
+                targetDeviceId = targetDeviceId,
+                targetPublicKey = targetPublicKey,
                 type = if (rejected || busy) SignalType.CALL_REJECT else SignalType.CALL_END,
                 profile = profile,
                 extra = JSONObject().apply {
                     put("callId", callId)
                     put("reason", if (busy) "BUSY" else if (rejected) "REJECTED" else "ENDED")
+                    put("senderUsername", profile.username)
                 }
             )
         }
+    }
+
+    /**
+     * Wraps private peer traffic inside a per-connection ECDH + AES-256-GCM encrypted envelope
+     * bound with AAD (`senderId|targetId|envelopeId`) when the peer's pinned public key is known.
+     */
+    private suspend fun sendPrivateOrSigned(
+        host: String,
+        port: Int,
+        targetDeviceId: String,
+        targetPublicKey: String,
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject
+    ): Boolean {
+        val resolvedPeerKey = targetPublicKey.ifBlank {
+            if (targetDeviceId.isNotBlank()) repository.getFriendByDeviceId(targetDeviceId)?.publicKeyBase64.orEmpty() else ""
+        }
+        if (type in PRIVATE_ENCRYPTED_TYPES && targetDeviceId.isNotBlank() && resolvedPeerKey.isNotBlank()) {
+            return try {
+                val envelopeId = UUID.randomUUID().toString()
+                val inner = JSONObject().apply {
+                    put("innerType", type.name)
+                    put("innerPayload", extra.toString())
+                }.toString()
+                val aad = "${profile.deviceId}|$targetDeviceId|$envelopeId"
+                val ciphertext = CryptoManager.encryptForPeer(
+                    myPrivateKeyBase64 = profile.privateKeyBase64,
+                    peerPublicKeyBase64 = resolvedPeerKey,
+                    plaintext = inner,
+                    aad = aad
+                )
+                sendSignedEnvelope(
+                    host = host,
+                    port = port,
+                    type = SignalType.ENCRYPTED_ENVELOPE,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("envelopeId", envelopeId)
+                        put("targetId", targetDeviceId)
+                        put("ciphertext", ciphertext)
+                        put("listenPort", localPort)
+                    }
+                )
+            } catch (e: Exception) {
+                AppDiagnosticsLogger.logError("E2EE", "Envelope encryption failed for ${type.name}", e)
+                false
+            }
+        }
+        return sendSignedEnvelope(host, port, type, profile, extra)
     }
 
     private fun sendSignedEnvelope(
@@ -966,15 +1320,15 @@ class LocalNetworkSignaling(
             client.close()
 
             val obj = JSONObject(line)
-            val typeName = obj.getString("type")
-            val type = SignalType.entries.firstOrNull { it.name == typeName } ?: return
+            val outerTypeName = obj.getString("type")
+            val outerType = SignalType.entries.firstOrNull { it.name == outerTypeName } ?: return
             val senderDeviceId = obj.getString("deviceId")
             val senderUsername = obj.getString("username")
             val senderPublicKey = obj.getString("publicKey")
-            val payloadStr = obj.getString("payload")
+            val outerPayloadStr = obj.getString("payload")
             val signature = obj.getString("signature")
 
-            val canonical = "$typeName|$senderDeviceId|$senderUsername|$payloadStr"
+            val canonical = "$outerTypeName|$senderDeviceId|$senderUsername|$outerPayloadStr"
             if (!CryptoManager.verifySignature(senderPublicKey, canonical, signature)) {
                 Log.w(TAG, "Dropped forged/unverified signaling packet from $remoteHost")
                 return
@@ -983,15 +1337,55 @@ class LocalNetworkSignaling(
             val myProfile = repository.getProfileOnce() ?: return
             if (senderDeviceId == myProfile.deviceId) return
 
-            val payload = JSONObject(payloadStr)
-            val senderPort = payload.optInt("listenPort", 0)
+            val outerPayload = JSONObject(outerPayloadStr)
             val existingFriend = repository.getFriendByDeviceId(senderDeviceId)
+
+            // Unwrap E2EE ENCRYPTED_ENVELOPE if present, verifying against pinned friend key & AAD
+            val type: SignalType
+            val payload: JSONObject
+            val senderPort: Int
+
+            if (outerType == SignalType.ENCRYPTED_ENVELOPE) {
+                val targetId = outerPayload.optString("targetId", "")
+                val envelopeId = outerPayload.optString("envelopeId", "")
+                val ciphertext = outerPayload.optString("ciphertext", "")
+                if (targetId != myProfile.deviceId || ciphertext.isBlank()) return
+
+                // Enforce pinned-key isolation for known friends
+                val pinnedKey = existingFriend?.publicKeyBase64?.takeIf { it.isNotBlank() }
+                if (pinnedKey != null && pinnedKey != senderPublicKey) {
+                    Log.w(TAG, "Dropped encrypted envelope: pinned key mismatch for $senderDeviceId")
+                    AppDiagnosticsLogger.logError("E2EE", "Pinned key mismatch from $senderUsername", details = "Rejected packet from $remoteHost")
+                    return
+                }
+                val aad = "$senderDeviceId|${myProfile.deviceId}|$envelopeId"
+                val decrypted = CryptoManager.decryptFromPeer(
+                    myPrivateKeyBase64 = myProfile.privateKeyBase64,
+                    peerPublicKeyBase64 = pinnedKey ?: senderPublicKey,
+                    encodedCiphertext = ciphertext,
+                    aad = aad
+                ) ?: run {
+                    Log.w(TAG, "Failed to decrypt per-peer envelope from $senderUsername")
+                    return
+                }
+                val innerObj = JSONObject(decrypted)
+                val innerTypeName = innerObj.getString("innerType")
+                type = SignalType.entries.firstOrNull { it.name == innerTypeName } ?: return
+                payload = JSONObject(innerObj.getString("innerPayload"))
+                senderPort = payload.optInt("listenPort", outerPayload.optInt("listenPort", 0))
+            } else {
+                type = outerType
+                payload = outerPayload
+                senderPort = payload.optInt("listenPort", 0)
+            }
 
             if (existingFriend != null && senderPort > 0) {
                 repository.updateFriendEndpoint(senderDeviceId, remoteHost, senderPort)
             }
 
             when (type) {
+                SignalType.ENCRYPTED_ENVELOPE -> return
+
                 SignalType.HELLO -> {
                     val peerPublic = payload.optBoolean("publicDiscoverable", true)
                     val peerCode = payload.optString("pairCode", "")
@@ -1028,7 +1422,8 @@ class LocalNetworkSignaling(
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = senderPort
+                        port = senderPort,
+                        pairingSource = "Scanned your QR / Code"
                     )
                     if (senderPort > 0) {
                         sendSignedEnvelope(
@@ -1090,13 +1485,14 @@ class LocalNetworkSignaling(
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = senderPort
+                        port = senderPort,
+                        pairingSource = "Local Network"
                     )
-                    _toastEvents.tryEmit("$senderUsername accepted your friend request!")
+                    _toastEvents.tryEmit("$senderUsername accepted your add request!")
                 }
 
                 SignalType.FRIEND_REJECT -> {
-                    _toastEvents.tryEmit("$senderUsername declined your friend request")
+                    _toastEvents.tryEmit("$senderUsername declined your add request")
                 }
 
                 SignalType.ROOM_JOIN -> {
@@ -1114,13 +1510,13 @@ class LocalNetworkSignaling(
                     val updatedRoom = current.copy(participants = updatedList)
                     _activeRoom.value = updatedRoom
 
-                    // Also ensure room peer is paired for 1-click Voice/Video call
                     repository.upsertFriend(
                         friendDeviceId = senderDeviceId,
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = senderPort
+                        port = senderPort,
+                        pairingSource = "Joined Room"
                     )
 
                     if (senderPort > 0) {
@@ -1166,7 +1562,14 @@ class LocalNetworkSignaling(
                         )
                         merged[p.deviceId] = p
                         if (p.deviceId != myProfile.deviceId) {
-                            repository.upsertFriend(p.deviceId, p.username, p.publicKeyBase64, p.hostAddress, p.port)
+                            repository.upsertFriend(
+                                friendDeviceId = p.deviceId,
+                                username = p.username,
+                                peerPublicKeyBase64 = p.publicKeyBase64,
+                                hostAddress = p.hostAddress,
+                                port = p.port,
+                                pairingSource = "Joined Room"
+                            )
                         }
                     }
                     _activeRoom.value = current.copy(participants = merged.values.toList())
@@ -1213,9 +1616,11 @@ class LocalNetworkSignaling(
                     _typingPeers.update { it - senderDeviceId }
 
                     if (senderPort > 0) {
-                        sendSignedEnvelope(
+                        sendPrivateOrSigned(
                             host = remoteHost,
                             port = senderPort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
                             type = SignalType.CHAT_DELIVERED,
                             profile = myProfile,
                             extra = JSONObject().apply { put("messageId", msgId) }
@@ -1252,7 +1657,8 @@ class LocalNetworkSignaling(
                         mime = payload.optString("mime", "application/octet-stream"),
                         totalChunks = payload.optInt("totalChunks", 1).coerceAtLeast(1),
                         durationSeconds = payload.optLong("durationSeconds", 0L),
-                        isViewOnce = payload.optBoolean("isViewOnce", false)
+                        isViewOnce = payload.optBoolean("isViewOnce", false),
+                        isVoiceNote = payload.optBoolean("isVoiceNote", mType == ChatMessageType.VOICE_NOTE)
                     )
                     _transferProgress.update { it + (msgId to 0.05f) }
                 }
@@ -1262,6 +1668,7 @@ class LocalNetworkSignaling(
                     val idx = payload.getInt("index")
                     val data = Base64.decode(payload.getString("data"), Base64.NO_WRAP)
                     val buffer = incomingMediaBuffers[msgId] ?: return
+                    if (buffer.peerDeviceId != senderDeviceId) return
                     buffer.chunks[idx] = data
                     val pct = (buffer.chunks.size.toFloat() / buffer.totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
                     _transferProgress.update { it + (msgId to pct) }
@@ -1276,6 +1683,7 @@ class LocalNetworkSignaling(
                 SignalType.CHAT_MEDIA_END -> {
                     val msgId = payload.getString("messageId")
                     val buffer = incomingMediaBuffers.remove(msgId) ?: return
+                    if (buffer.peerDeviceId != senderDeviceId) return
                     _transferProgress.update { it - msgId }
 
                     val out = ByteArrayOutputStream()
@@ -1283,16 +1691,23 @@ class LocalNetworkSignaling(
                         buffer.chunks[i]?.let { out.write(it) }
                     }
                     val bytes = out.toByteArray()
-                    val ext = when (buffer.messageType) {
-                        ChatMessageType.IMAGE -> "jpg"
-                        ChatMessageType.VIDEO -> "mp4"
-                        ChatMessageType.VOICE_NOTE -> "m4a"
-                        ChatMessageType.AUDIO -> "mp3"
+                    val ext = when {
+                        buffer.mime.equals("image/gif", ignoreCase = true) -> "gif"
+                        buffer.messageType == ChatMessageType.IMAGE -> "jpg"
+                        buffer.messageType == ChatMessageType.VIDEO -> "mp4"
+                        buffer.messageType == ChatMessageType.VOICE_NOTE -> "m4a"
+                        buffer.messageType == ChatMessageType.AUDIO -> "mp3"
                         else -> "bin"
                     }
-                    val savedFile = ChatMediaStorage.saveBytesToPrivateFile(context, bytes, buffer.fileName, ext)
+                    // Strictly isolated per-peer subfolder!
+                    val savedFile = ChatMediaStorage.saveBytesToPrivateFile(
+                        context = context,
+                        bytes = bytes,
+                        fileName = buffer.fileName,
+                        fallbackExt = ext,
+                        peerId = senderDeviceId
+                    )
 
-                    // Optional auto-export to Gallery if user enabled it in Settings (and NOT View-Once!)
                     val mySettings = repository.settingsFlow.first()
                     if (mySettings.saveChatMediaToGallery && !buffer.isViewOnce) {
                         ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buffer.mime)
@@ -1314,14 +1729,17 @@ class LocalNetworkSignaling(
                         isViewOnce = buffer.isViewOnce,
                         deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
                         isUnread = !isChatCurrentlyOpen,
-                        createdAt = System.currentTimeMillis()
+                        createdAt = System.currentTimeMillis(),
+                        isVoiceNote = buffer.isVoiceNote
                     )
                     repository.saveChatMessage(entity)
 
                     if (senderPort > 0) {
-                        sendSignedEnvelope(
+                        sendPrivateOrSigned(
                             host = remoteHost,
                             port = senderPort,
+                            targetDeviceId = senderDeviceId,
+                            targetPublicKey = senderPublicKey,
                             type = SignalType.CHAT_DELIVERED,
                             profile = myProfile,
                             extra = JSONObject().apply { put("messageId", msgId) }
@@ -1330,10 +1748,11 @@ class LocalNetworkSignaling(
                     if (!isChatCurrentlyOpen) {
                         val label = when {
                             buffer.isViewOnce -> "View-once media"
+                            buffer.mime.equals("image/gif", ignoreCase = true) -> "GIF"
                             buffer.messageType == ChatMessageType.IMAGE -> "Photo"
                             buffer.messageType == ChatMessageType.VIDEO -> "Video"
-                            buffer.messageType == ChatMessageType.VOICE_NOTE -> "Voice message"
-                            buffer.messageType == ChatMessageType.AUDIO -> "Audio"
+                            buffer.isVoiceNote || buffer.messageType == ChatMessageType.VOICE_NOTE -> "Voice note"
+                            buffer.messageType == ChatMessageType.AUDIO -> "Audio track"
                             else -> "File: ${buffer.fileName}"
                         }
                         CallNotificationManager.showChatMessageNotification(
@@ -1398,6 +1817,7 @@ class LocalNetworkSignaling(
                                 JSONObject().apply {
                                     put("callId", payload.optString("callId"))
                                     put("reason", "REJECTED")
+                                    put("senderUsername", myProfile.username)
                                 }
                             )
                         }
@@ -1414,6 +1834,7 @@ class LocalNetworkSignaling(
                         ?: CallType.VIDEO
                     val sdp = payload.getString("sdp")
                     val dtlsFp = payload.optString("dtlsFp", CryptoManager.extractDtlsFingerprint(sdp))
+                    val isRejoin = payload.optBoolean("isRejoin", false)
                     _incomingCallOffers.tryEmit(
                         IncomingLanCallOffer(
                             callId = callId,
@@ -1424,7 +1845,8 @@ class LocalNetworkSignaling(
                             callerHost = remoteHost,
                             callerPort = senderPort,
                             offerSdp = sdp,
-                            dtlsFingerprint = dtlsFp
+                            dtlsFingerprint = dtlsFp,
+                            isRejoin = isRejoin
                         )
                     )
                 }
@@ -1445,11 +1867,13 @@ class LocalNetworkSignaling(
 
                 SignalType.CALL_REJECT -> {
                     val reason = payload.optString("reason", "REJECTED")
-                    _remoteCallEnded.tryEmit(payload.optString("callId") to reason)
+                    val endedBy = payload.optString("senderUsername", existingFriend?.username ?: senderUsername)
+                    _remoteCallEnded.tryEmit(payload.optString("callId") to "$reason|$endedBy")
                 }
 
                 SignalType.CALL_END -> {
-                    _remoteCallEnded.tryEmit(payload.optString("callId") to "ENDED")
+                    val endedBy = payload.optString("senderUsername", existingFriend?.username ?: senderUsername)
+                    _remoteCallEnded.tryEmit(payload.optString("callId") to "ENDED|$endedBy")
                 }
             }
         } catch (e: Exception) {

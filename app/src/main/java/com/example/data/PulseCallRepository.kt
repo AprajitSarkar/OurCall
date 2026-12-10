@@ -5,6 +5,9 @@ import android.content.Context
 import android.provider.Settings
 import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
+import com.example.data.local.ActiveCallRecoverySnapshot
+import com.example.data.local.AppBackgroundStyle
+import com.example.data.local.AppThemePreset
 import com.example.data.local.CallDirection
 import com.example.data.local.CallRecordEntity
 import com.example.data.local.CallStatus
@@ -41,6 +44,7 @@ class PulseCallRepository(
     val friendsFlow: Flow<List<FriendEntity>> = dao.observeFriends()
     val callHistoryFlow: Flow<List<CallRecordEntity>> = dao.observeCallHistory()
     val settingsFlow: Flow<UserSettings> = settingsStore.settingsFlow
+    val activeCallRecoveryFlow: Flow<ActiveCallRecoverySnapshot?> = settingsStore.activeCallRecoveryFlow
 
     val latestChatByPeerFlow: Flow<Map<String, ChatMessageEntity>> =
         dao.observeLatestMessagesByPeer().map { list -> list.associateBy { it.peerDeviceId } }
@@ -92,7 +96,8 @@ class PulseCallRepository(
         username: String,
         peerPublicKeyBase64: String,
         hostAddress: String? = null,
-        port: Int = 0
+        port: Int = 0,
+        pairingSource: String = ""
     ): FriendEntity {
         val myProfile = dao.getProfileOnce()
         val existing = dao.getFriendByDeviceId(friendDeviceId)
@@ -110,7 +115,8 @@ class PulseCallRepository(
             lastPort = if (port > 0) port else (existing?.lastPort ?: 0),
             addedAt = existing?.addedAt ?: System.currentTimeMillis(),
             lastSeenAt = System.currentTimeMillis(),
-            isFavorite = existing?.isFavorite ?: false
+            isFavorite = existing?.isFavorite ?: false,
+            pairingSource = pairingSource.ifBlank { existing?.pairingSource.orEmpty() }
         )
         dao.upsertFriend(friend)
         return friend
@@ -206,10 +212,23 @@ class PulseCallRepository(
         dao.markViewOnceConsumed(messageId)
     }
 
+    suspend fun deleteCallRecordsByIds(callIds: List<String>) {
+        if (callIds.isNotEmpty()) dao.deleteCallRecordsByIds(callIds)
+    }
+
     suspend fun deleteChatMessage(messageId: String) {
         val msg = dao.getChatMessageById(messageId)
         ChatMediaStorage.secureDelete(msg?.mediaPath)
         dao.deleteChatMessage(messageId)
+    }
+
+    suspend fun deleteChatMessagesByIds(messageIds: List<String>) {
+        if (messageIds.isEmpty()) return
+        messageIds.forEach { id ->
+            val msg = dao.getChatMessageById(id)
+            ChatMediaStorage.secureDelete(msg?.mediaPath)
+        }
+        dao.deleteChatMessagesByIds(messageIds)
     }
 
     /**
@@ -322,4 +341,12 @@ class PulseCallRepository(
     suspend fun setScreenShareFps(option: FpsOption) = settingsStore.setScreenShareFps(option)
     suspend fun setAdaptiveBitrateEnabled(enabled: Boolean) = settingsStore.setAdaptiveBitrateEnabled(enabled)
     suspend fun setSaveChatMediaToGallery(enabled: Boolean) = settingsStore.setSaveChatMediaToGallery(enabled)
+    suspend fun setThemePreset(preset: AppThemePreset) = settingsStore.setThemePreset(preset)
+    suspend fun setBackgroundStyle(style: AppBackgroundStyle) = settingsStore.setBackgroundStyle(style)
+    suspend fun setSurfaceTransparency(alpha: Float) = settingsStore.setSurfaceTransparency(alpha)
+    suspend fun saveActiveCallRecovery(snapshot: ActiveCallRecoverySnapshot) = settingsStore.saveActiveCallRecovery(snapshot)
+    suspend fun clearActiveCallRecovery() = settingsStore.clearActiveCallRecovery()
+    suspend fun setGithubRepoSlug(slug: String) = settingsStore.setGithubRepoSlug(slug)
+    suspend fun setAutoCheckUpdates(enabled: Boolean) = settingsStore.setAutoCheckUpdates(enabled)
+    suspend fun setSkippedUpdateId(updateId: String) = settingsStore.setSkippedUpdateId(updateId)
 }

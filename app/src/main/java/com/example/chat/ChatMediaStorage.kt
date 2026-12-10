@@ -2,44 +2,72 @@ package com.example.chat
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
+import com.example.diagnostics.AppDiagnosticsLogger
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 
 /**
- * Manages strictly private on-device chat/in-call media storage with optional
- * zero-permission MediaStore export to public Gallery and secure View-Once deletion.
+ * Manages strictly private per-peer on-device chat/in-call media storage with
+ * zero-permission MediaStore export to public Gallery, FileProvider external opening,
+ * and secure View-Once deletion.
  */
 object ChatMediaStorage {
 
     private const val MEDIA_DIR = "ourcall_chat_media"
 
-    private fun ensureDir(context: Context): File {
-        val dir = File(context.filesDir, MEDIA_DIR)
+    private fun ensureDir(context: Context, peerId: String = "shared"): File {
+        val safePeer = peerId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(36).ifBlank { "shared" }
+        val dir = File(File(context.filesDir, MEDIA_DIR), safePeer)
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
-    fun createVoiceNoteFile(context: Context): File {
-        return File(ensureDir(context), "voice_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.m4a")
+    fun createVoiceNoteFile(context: Context, peerId: String = "shared"): File {
+        return File(
+            ensureDir(context, peerId),
+            "voice_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.m4a"
+        )
     }
 
-    fun createIncomingMediaFile(context: Context, fileName: String?, fallbackExt: String): File {
+    fun createCameraCaptureFile(context: Context, peerId: String = "shared", isVideo: Boolean): File {
+        val ext = if (isVideo) "mp4" else "jpg"
+        val prefix = if (isVideo) "cam_vid" else "cam_img"
+        return File(
+            ensureDir(context, peerId),
+            "${prefix}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$ext"
+        )
+    }
+
+    fun createIncomingMediaFile(
+        context: Context,
+        fileName: String?,
+        fallbackExt: String,
+        peerId: String = "shared"
+    ): File {
         val safeName = fileName
             ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
             ?.take(48)
             ?.takeIf { it.isNotBlank() }
             ?: "media_${System.currentTimeMillis()}.$fallbackExt"
-        return File(ensureDir(context), "${UUID.randomUUID().toString().take(8)}_$safeName")
+        return File(ensureDir(context, peerId), "${UUID.randomUUID().toString().take(8)}_$safeName")
     }
 
-    fun copyUriToPrivateFile(context: Context, uri: Uri, fallbackExt: String): Triple<File, String, Long>? {
+    fun copyUriToPrivateFile(
+        context: Context,
+        uri: Uri,
+        fallbackExt: String,
+        peerId: String = "shared"
+    ): Triple<File, String, Long>? {
         return try {
             val resolver = context.contentResolver
             var displayName: String? = null
@@ -50,23 +78,64 @@ object ChatMediaStorage {
                 }
             }
             val mime = resolver.getType(uri) ?: "application/octet-stream"
-            val ext = displayName?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() } ?: fallbackExt
-            val dest = createIncomingMediaFile(context, displayName ?: "share.$ext", ext)
+            val extFromMime = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            val ext = displayName?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() }
+                ?: extFromMime
+                ?: fallbackExt
+            val dest = createIncomingMediaFile(context, displayName ?: "share.$ext", ext, peerId)
             resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(dest).use { output ->
                     input.copyTo(output)
                 }
             } ?: return null
             Triple(dest, displayName ?: dest.name, dest.length())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("MediaStorage", "Failed to copy selected URI", e)
             null
         }
     }
 
-    fun saveBytesToPrivateFile(context: Context, bytes: ByteArray, fileName: String?, fallbackExt: String): File {
-        val dest = createIncomingMediaFile(context, fileName, fallbackExt)
+    fun saveBytesToPrivateFile(
+        context: Context,
+        bytes: ByteArray,
+        fileName: String?,
+        fallbackExt: String,
+        peerId: String = "shared"
+    ): File {
+        val dest = createIncomingMediaFile(context, fileName, fallbackExt, peerId)
         FileOutputStream(dest).use { it.write(bytes) }
         return dest
+    }
+
+    /**
+     * Opens any received/sent file (PDF, audio track, APK, ZIP, DOC, image, video) with a
+     * supported installed app via Android FileProvider + ACTION_VIEW chooser.
+     */
+    fun openWithSupportedApp(context: Context, filePath: String?, mimeType: String?): Boolean {
+        if (filePath.isNullOrBlank()) return false
+        val file = File(filePath)
+        if (!file.exists()) return false
+        return try {
+            val authority = "${context.packageName}.fileprovider"
+            val contentUri = FileProvider.getUriForFile(context, authority, file)
+            val ext = file.extension.lowercase()
+            val resolvedMime = mimeType?.takeIf { it.isNotBlank() && it != "*/*" }
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "*/*"
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, resolvedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(viewIntent, "Open with").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            true
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("FileOpen", "Unable to open file ${file.name}", e)
+            false
+        }
     }
 
     /**
@@ -116,7 +185,8 @@ object ChatMediaStorage {
                 resolver.update(uri, values, null, null)
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("MediaStorage", "Failed exporting ${file.name} to Gallery", e)
             false
         }
     }

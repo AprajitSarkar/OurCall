@@ -80,11 +80,13 @@ jobs:
       - name: Build OurCall APK
         shell: bash
         run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          GRADLE_ARGS="-POURCALL_GITHUB_REPO=${GITHUB_REPOSITORY} -POURCALL_BUILD_NUMBER=${GITHUB_RUN_NUMBER} -POURCALL_BUILD_SHA=${SHORT_SHA}"
           if [ -f ./gradlew ] && [ -f ./gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x ./gradlew
-            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+            ./gradlew :app:assembleDebug $GRADLE_ARGS --no-daemon --stacktrace
           else
-            gradle :app:assembleDebug --no-daemon --stacktrace
+            gradle :app:assembleDebug $GRADLE_ARGS --no-daemon --stacktrace
           fi
 
       - name: Prepare release APK file
@@ -102,11 +104,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s 2>/dev/null || echo 'Latest OurCall build')"
+          RELEASE_TITLE="OurCall v1.0.${GITHUB_RUN_NUMBER}"
+          RELEASE_NOTES="Latest **OurCall** Android build (build:${GITHUB_RUN_NUMBER}, commit \`${SHORT_SHA}\`).
+
+What's new:
+- ${COMMIT_MSG}
+
+Download \`OurCall.apk\` below on your phone and tap to install."
+
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest OurCall.apk --clobber
+            gh release edit latest --title "$RELEASE_TITLE" --notes "$RELEASE_NOTES" --latest
           else
             gh release create latest OurCall.apk \
-              --title "OurCall Latest APK" \
-              --notes "Automatically built **OurCall** Android APK. Download \`OurCall.apk\` below directly on your phone and tap to install." \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES" \
               --latest
           fi

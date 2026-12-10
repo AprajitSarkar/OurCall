@@ -424,12 +424,14 @@ fun ActiveCallScreen(
                     CallPhase.OUTGOING_RINGING -> "Ringing securely…"
                     CallPhase.CONNECTING -> "Verifying DTLS-SRTP keys…"
                     CallPhase.CONNECTED -> formatCallDuration(callState.elapsedSeconds)
+                    CallPhase.RECONNECTING -> "Reconnecting… ${callState.reconnectSecondsRemaining}s"
                     CallPhase.ENDED -> callState.endReasonMessage ?: "Call ended"
                     else -> ""
                 },
                 isPulsing = callState.phase == CallPhase.INCOMING_RINGING ||
                     callState.phase == CallPhase.OUTGOING_RINGING ||
-                    callState.phase == CallPhase.CONNECTED,
+                    callState.phase == CallPhase.CONNECTED ||
+                    callState.phase == CallPhase.RECONNECTING,
                 isEndedError = callState.phase == CallPhase.ENDED
             )
         }
@@ -526,12 +528,32 @@ fun ActiveCallScreen(
                             ) {
                                 Text(callState.peerUsername, style = MaterialTheme.typography.titleSmall, color = Color.White)
                                 Text(
-                                    text = if (callState.phase == CallPhase.CONNECTED) formatCallDuration(callState.elapsedSeconds) else "Connecting…",
+                                    text = when (callState.phase) {
+                                        CallPhase.CONNECTED -> formatCallDuration(callState.elapsedSeconds)
+                                        CallPhase.RECONNECTING -> "Reconnecting ${callState.reconnectSecondsRemaining}s"
+                                        else -> "Connecting…"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = MonoFontFamily,
-                                    color = OnlinePulseGreen
+                                    color = if (callState.phase == CallPhase.RECONNECTING) Color(0xFFF59E0B) else OnlinePulseGreen
                                 )
                             }
+                        }
+                    }
+
+                    if (callState.phase == CallPhase.RECONNECTING) {
+                        Surface(
+                            color = Color(0xFF451A03).copy(alpha = 0.90f),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f), RoundedCornerShape(50))
+                        ) {
+                            Text(
+                                text = "Reconnecting… ${callState.reconnectSecondsRemaining}s left",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = MonoFontFamily,
+                                color = Color(0xFFFDE68A),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
                         }
                     }
 

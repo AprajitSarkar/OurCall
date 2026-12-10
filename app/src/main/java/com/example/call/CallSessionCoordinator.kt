@@ -11,12 +11,14 @@ import android.util.Base64
 import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
 import com.example.data.PulseCallRepository
+import com.example.data.local.ActiveCallRecoverySnapshot
 import com.example.data.local.CallDirection
 import com.example.data.local.CallStatus
 import com.example.data.local.CallType
 import com.example.data.local.FpsOption
 import com.example.data.local.FriendEntity
 import com.example.data.local.ResolutionOption
+import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.p2p.IncomingLanCallOffer
 import com.example.p2p.InviteCodeCodec
 import com.example.p2p.InviteKind
@@ -55,6 +57,7 @@ enum class CallPhase {
     INCOMING_RINGING,
     CONNECTING,
     CONNECTED,
+    RECONNECTING,
     ENDED
 }
 
@@ -132,6 +135,7 @@ data class ActiveCallUiState(
     val generatedOfferCode: String? = null,
     val generatedAnswerCode: String? = null,
     val endReasonMessage: String? = null,
+    val reconnectSecondsRemaining: Int = 0,
     val inCallPopupMedia: InCallPopupMedia? = null,
     val pendingFileOffer: PendingFileOffer? = null,
     val activeInCallTransfer: ActiveInCallTransfer? = null,
@@ -184,6 +188,7 @@ class CallSessionCoordinator(
     private var callStartedAtMillis: Long = 0L
     private var timerJob: Job? = null
     private var telemetryJob: Job? = null
+    private var reconnectJob: Job? = null
     private var outgoingTransferJob: Job? = null
     private var hasSyncedRecoveryOverDc = false
     private var localInPipMode = false
@@ -199,17 +204,70 @@ class CallSessionCoordinator(
     }
 
     private fun observeSignalingAndEngine() {
-        // Incoming LAN call offers
+        // Incoming LAN call offers (supports both fresh incoming calls and 60s seamless rejoin offers)
         scope.launch {
             localSignaling.incomingCallOffers.collect { offer ->
-                val curPhase = _callState.value.phase
+                val cur = _callState.value
+                val curPhase = cur.phase
+
+                // Seamless auto-reattach if the SAME peer sends a rejoin offer during our 60s reconnect window
+                if (offer.isRejoin &&
+                    cur.peerDeviceId == offer.callerDeviceId &&
+                    (curPhase == CallPhase.RECONNECTING || curPhase == CallPhase.CONNECTED || curPhase == CallPhase.CONNECTING)
+                ) {
+                    reconnectJob?.cancel()
+                    reconnectJob = null
+                    activeRemoteHost = offer.callerHost
+                    activeRemotePort = offer.callerPort
+                    _callState.update {
+                        it.copy(
+                            callId = offer.callId,
+                            phase = CallPhase.CONNECTING,
+                            reconnectSecondsRemaining = 0
+                        )
+                    }
+                    scope.launch {
+                        val settings = repository.settingsFlow.first()
+                        hasSyncedRecoveryOverDc = false
+                        webRtcEngine.startSession(
+                            isVideoCall = offer.callType == CallType.VIDEO,
+                            cameraResolution = settings.cameraResolution,
+                            cameraFps = settings.cameraFps,
+                            adaptiveBitrate = settings.adaptiveBitrateEnabled,
+                            noiseSuppression = settings.noiseSuppressionEnabled,
+                            isInitiator = false,
+                            pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
+                        )
+                        val answerSdp = webRtcEngine.acceptOfferAndCreateAnswer(
+                            remoteOfferSdp = offer.offerSdp,
+                            waitForFullIce = false,
+                            isVideoCall = offer.callType == CallType.VIDEO
+                        )
+                        if (answerSdp != null) {
+                            recomputeSafetyCodeWithDtls()
+                            localSignaling.sendCallAnswer(
+                                host = offer.callerHost,
+                                port = offer.callerPort,
+                                callId = offer.callId,
+                                answerSdp = answerSdp,
+                                targetDeviceId = offer.callerDeviceId,
+                                targetPublicKey = offer.callerPublicKeyBase64
+                            )
+                            _events.tryEmit("Reconnected with @${offer.callerUsername}")
+                        }
+                    }
+                    return@collect
+                }
+
                 if (curPhase != CallPhase.IDLE && curPhase != CallPhase.ENDED) {
                     localSignaling.sendCallEnd(
                         host = offer.callerHost,
                         port = offer.callerPort,
                         callId = offer.callId,
                         rejected = true,
-                        busy = true
+                        busy = true,
+                        targetDeviceId = offer.callerDeviceId,
+                        targetPublicKey = offer.callerPublicKeyBase64
                     )
                     return@collect
                 }
@@ -253,12 +311,13 @@ class CallSessionCoordinator(
         scope.launch {
             localSignaling.remoteCallAnswers.collect { (callId, answerSdp) ->
                 val cur = _callState.value
-                if (cur.callId == callId && (cur.phase == CallPhase.OUTGOING_RINGING || cur.phase == CallPhase.CONNECTING)) {
+                if (cur.callId == callId && (cur.phase == CallPhase.OUTGOING_RINGING || cur.phase == CallPhase.CONNECTING || cur.phase == CallPhase.RECONNECTING)) {
                     _callState.update { it.copy(phase = CallPhase.CONNECTING) }
                     val ok = webRtcEngine.setRemoteAnswer(answerSdp)
                     if (ok) {
                         recomputeSafetyCodeWithDtls()
                     } else {
+                        AppDiagnosticsLogger.logError("Call", "DTLS fingerprint mismatch on remote answer", details = "callId=$callId")
                         _events.tryEmit("Security alert: DTLS fingerprint mismatch. Call aborted.")
                         endActiveCall()
                     }
@@ -276,21 +335,24 @@ class CallSessionCoordinator(
             }
         }
 
-        // Remote hangup / explicit reject / busy
+        // Remote hangup / explicit reject / busy (explicit "@handle" attribution)
         scope.launch {
-            localSignaling.remoteCallEnded.collect { (callId, reason) ->
+            localSignaling.remoteCallEnded.collect { (callId, reasonPayload) ->
                 val cur = _callState.value
                 if (cur.callId == callId && cur.phase != CallPhase.IDLE && cur.phase != CallPhase.ENDED) {
+                    val parts = reasonPayload.split("|", limit = 2)
+                    val reason = parts[0]
+                    val remoteHandle = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: cur.peerUsername
                     val isBusy = reason.equals("BUSY", ignoreCase = true)
                     val isRejected = reason.equals("REJECTED", ignoreCase = true) || isBusy
                     val notice = when {
-                        isBusy -> "${cur.peerUsername} is busy on another call"
-                        isRejected -> "Call rejected by ${cur.peerUsername}"
-                        else -> null
+                        isBusy -> "@$remoteHandle is busy on another call"
+                        isRejected -> "Call rejected by @$remoteHandle"
+                        else -> "Ended by @$remoteHandle"
                     }
-                    notice?.let { _events.tryEmit(it) }
+                    _events.tryEmit(notice)
                     finalizeCall(
-                        status = if (isRejected) CallStatus.DECLINED else if (cur.phase == CallPhase.CONNECTED) CallStatus.COMPLETED else CallStatus.MISSED,
+                        status = if (isRejected) CallStatus.DECLINED else if (cur.phase == CallPhase.CONNECTED || cur.phase == CallPhase.RECONNECTING) CallStatus.COMPLETED else CallStatus.MISSED,
                         notifyRemote = false,
                         endNotice = notice
                     )
@@ -298,7 +360,7 @@ class CallSessionCoordinator(
             }
         }
 
-        // Local ICE candidates -> LAN
+        // Local ICE candidates -> LAN (double-encrypted inside per-peer envelope)
         scope.launch {
             webRtcEngine.localIceCandidates.collect { candidate ->
                 val host = activeRemoteHost
@@ -311,34 +373,51 @@ class CallSessionCoordinator(
                         callId = cur.callId,
                         sdpMid = candidate.sdpMid ?: "0",
                         sdpMLineIndex = candidate.sdpMLineIndex,
-                        candidateSdp = candidate.sdp
+                        candidateSdp = candidate.sdp,
+                        targetDeviceId = cur.peerDeviceId,
+                        targetPublicKey = cur.peerPublicKeyBase64
                     )
                 }
             }
         }
 
-        // WebRTC connection state transitions
+        // WebRTC connection state transitions (with 60-second automatic reconnect grace window)
         scope.launch {
             webRtcEngine.connectionState.collect { pcState ->
                 val cur = _callState.value
                 if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.ENDED) return@collect
                 when (pcState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
+                        reconnectJob?.cancel()
+                        reconnectJob = null
+                        val wasReconnecting = cur.phase == CallPhase.RECONNECTING
                         if (cur.phase != CallPhase.CONNECTED) {
-                            val now = System.currentTimeMillis()
+                            val now = cur.connectedAtMillis ?: System.currentTimeMillis()
                             _callState.update {
-                                it.copy(phase = CallPhase.CONNECTED, connectedAtMillis = now)
+                                it.copy(
+                                    phase = CallPhase.CONNECTED,
+                                    connectedAtMillis = now,
+                                    reconnectSecondsRemaining = 0
+                                )
                             }
                             recomputeSafetyCodeWithDtls()
+                            persistActiveRecoverySnapshot()
                             startTimer()
                             syncOngoingNotification()
+                            if (wasReconnecting) {
+                                _events.tryEmit("Call reconnected with @${cur.peerUsername}")
+                            }
                         }
                     }
                     PeerConnection.PeerConnectionState.FAILED,
                     PeerConnection.PeerConnectionState.DISCONNECTED -> {
                         if (cur.phase == CallPhase.CONNECTED) {
-                            _events.tryEmit("Call ended")
-                            finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
+                            if (cur.isServerlessQrSession) {
+                                _events.tryEmit("Direct link disconnected")
+                                finalizeCall(CallStatus.COMPLETED, notifyRemote = false, endNotice = "Connection lost")
+                            } else {
+                                beginReconnectGraceWindow()
+                            }
                         }
                     }
                     else -> {}
@@ -463,9 +542,111 @@ class CallSessionCoordinator(
                 port = targetPort,
                 callId = callId,
                 callType = callType,
-                offerSdp = offerSdp
+                offerSdp = offerSdp,
+                targetDeviceId = friend.friendDeviceId,
+                targetPublicKey = friend.publicKeyBase64,
+                isRejoin = false
             )
             syncOngoingNotification()
+        }
+    }
+
+    /**
+     * Rejoins a call within the 60-second recovery window after an unexpected app restart/process kill.
+     */
+    fun rejoinCallFromRecovery(snapshot: ActiveCallRecoverySnapshot) {
+        scope.launch {
+            repository.clearActiveCallRecovery()
+            val discovered = localSignaling.discoveredPeers.value[snapshot.peerDeviceId]
+            val targetHost = discovered?.hostAddress ?: snapshot.hostAddress
+            val targetPort = discovered?.port ?: snapshot.port
+            if (targetHost.isBlank() || targetPort <= 0) {
+                _events.tryEmit("Unable to reach @${snapshot.peerUsername} to rejoin call")
+                return@launch
+            }
+            val friend = repository.friendsFlow.first().firstOrNull { it.friendDeviceId == snapshot.peerDeviceId }
+            val peerPub = discovered?.publicKeyBase64?.takeIf { it.isNotBlank() }
+                ?: friend?.publicKeyBase64.orEmpty()
+            sessionGeneration.incrementAndGet()
+            val myProfile = repository.getProfileOnce() ?: return@launch
+            val settings = repository.settingsFlow.first()
+            activeRemoteHost = targetHost
+            activeRemotePort = targetPort
+            callStartedAtMillis = System.currentTimeMillis()
+            hasSyncedRecoveryOverDc = false
+
+            audioRouteManager.startForCall(defaultToSpeaker = snapshot.callType == CallType.VIDEO)
+            val baseSafety = if (peerPub.isNotBlank()) {
+                CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, peerPub)
+            } else ""
+            _callState.value = ActiveCallUiState(
+                phase = CallPhase.RECONNECTING,
+                callId = snapshot.callId,
+                callType = snapshot.callType,
+                direction = CallDirection.OUTGOING,
+                peerDeviceId = snapshot.peerDeviceId,
+                peerUsername = snapshot.peerUsername,
+                peerPublicKeyBase64 = peerPub,
+                safetyCode = baseSafety,
+                isVideoEnabled = snapshot.callType == CallType.VIDEO,
+                isPrivacyShieldActive = settings.secureScreenEnabled,
+                activeResolution = settings.cameraResolution,
+                activeFps = settings.cameraFps,
+                audioRoute = audioRouteManager.state.value,
+                reconnectSecondsRemaining = 30
+            )
+
+            webRtcEngine.startSession(
+                isVideoCall = snapshot.callType == CallType.VIDEO,
+                cameraResolution = settings.cameraResolution,
+                cameraFps = settings.cameraFps,
+                adaptiveBitrate = settings.adaptiveBitrateEnabled,
+                noiseSuppression = settings.noiseSuppressionEnabled,
+                isInitiator = true
+            )
+            val offerSdp = webRtcEngine.createOffer(waitForFullIce = false, isVideoCall = snapshot.callType == CallType.VIDEO)
+            if (offerSdp == null) {
+                AppDiagnosticsLogger.logError("Call", "Failed to create rejoin WebRTC offer")
+                finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
+                return@launch
+            }
+            localSignaling.sendCallOffer(
+                host = targetHost,
+                port = targetPort,
+                callId = snapshot.callId,
+                callType = snapshot.callType,
+                offerSdp = offerSdp,
+                targetDeviceId = snapshot.peerDeviceId,
+                targetPublicKey = peerPub,
+                isRejoin = true
+            )
+            syncOngoingNotification()
+            beginReconnectGraceWindow(initialSeconds = 30, sendInitialOffer = false)
+        }
+    }
+
+    /**
+     * Explicitly declines rejoining a recovered call and notifies the remote peer so they see "Ended by @username".
+     */
+    fun declineCallRecovery(snapshot: ActiveCallRecoverySnapshot) {
+        scope.launch {
+            repository.clearActiveCallRecovery()
+            val discovered = localSignaling.discoveredPeers.value[snapshot.peerDeviceId]
+            val targetHost = discovered?.hostAddress ?: snapshot.hostAddress
+            val targetPort = discovered?.port ?: snapshot.port
+            val friend = repository.friendsFlow.first().firstOrNull { it.friendDeviceId == snapshot.peerDeviceId }
+            val peerPub = discovered?.publicKeyBase64?.takeIf { it.isNotBlank() }
+                ?: friend?.publicKeyBase64.orEmpty()
+            if (targetHost.isNotBlank() && targetPort > 0) {
+                localSignaling.sendCallEnd(
+                    host = targetHost,
+                    port = targetPort,
+                    callId = snapshot.callId,
+                    rejected = false,
+                    targetDeviceId = snapshot.peerDeviceId,
+                    targetPublicKey = peerPub
+                )
+            }
         }
     }
 
@@ -500,7 +681,14 @@ class CallSessionCoordinator(
                 return@launch
             }
             recomputeSafetyCodeWithDtls()
-            localSignaling.sendCallAnswer(offer.callerHost, offer.callerPort, offer.callId, answerSdp)
+            localSignaling.sendCallAnswer(
+                host = offer.callerHost,
+                port = offer.callerPort,
+                callId = offer.callId,
+                answerSdp = answerSdp,
+                targetDeviceId = offer.callerDeviceId,
+                targetPublicKey = offer.callerPublicKeyBase64
+            )
             syncOngoingNotification()
         }
     }
@@ -514,7 +702,9 @@ class CallSessionCoordinator(
                 host = offer.callerHost,
                 port = offer.callerPort,
                 callId = offer.callId,
-                rejected = true
+                rejected = true,
+                targetDeviceId = offer.callerDeviceId,
+                targetPublicKey = offer.callerPublicKeyBase64
             )
         }
         finalizeCall(CallStatus.DECLINED, notifyRemote = false)
@@ -979,8 +1169,111 @@ class CallSessionCoordinator(
 
     fun endActiveCall() {
         val cur = _callState.value
-        val status = if (cur.phase == CallPhase.CONNECTED) CallStatus.COMPLETED else CallStatus.MISSED
+        val status = if (cur.phase == CallPhase.CONNECTED || cur.phase == CallPhase.RECONNECTING) {
+            CallStatus.COMPLETED
+        } else {
+            CallStatus.MISSED
+        }
         finalizeCall(status = status, notifyRemote = true)
+    }
+
+    private fun beginReconnectGraceWindow(
+        initialSeconds: Int = 60,
+        sendInitialOffer: Boolean = true
+    ) {
+        if (reconnectJob?.isActive == true) return
+        val gen = sessionGeneration.get()
+        _callState.update {
+            it.copy(
+                phase = CallPhase.RECONNECTING,
+                reconnectSecondsRemaining = initialSeconds
+            )
+        }
+        syncOngoingNotification()
+        persistActiveRecoverySnapshot()
+        _events.tryEmit("Connection interrupted — reconnecting for ${initialSeconds}s…")
+
+        reconnectJob = scope.launch {
+            var remaining = initialSeconds
+            while (remaining > 0 && isActive && sessionGeneration.get() == gen &&
+                _callState.value.phase == CallPhase.RECONNECTING
+            ) {
+                if ((sendInitialOffer && remaining == initialSeconds) || (remaining < initialSeconds && remaining % 10 == 0)) {
+                    attemptSilentRejoinOffer()
+                }
+                delay(1000L)
+                remaining--
+                if (sessionGeneration.get() != gen || _callState.value.phase != CallPhase.RECONNECTING) return@launch
+                _callState.update { it.copy(reconnectSecondsRemaining = remaining) }
+                if (remaining % 5 == 0) persistActiveRecoverySnapshot()
+            }
+            if (sessionGeneration.get() == gen && _callState.value.phase == CallPhase.RECONNECTING) {
+                finalizeCall(
+                    status = CallStatus.COMPLETED,
+                    notifyRemote = false,
+                    endNotice = "Could not reconnect with @${_callState.value.peerUsername}"
+                )
+            }
+        }
+    }
+
+    private suspend fun attemptSilentRejoinOffer() {
+        val cur = _callState.value
+        if (cur.phase != CallPhase.RECONNECTING || cur.isServerlessQrSession) return
+        val discovered = localSignaling.discoveredPeers.value[cur.peerDeviceId]
+        val host = discovered?.hostAddress ?: activeRemoteHost ?: return
+        val port = discovered?.port ?: activeRemotePort
+        if (host.isBlank() || port <= 0) return
+        activeRemoteHost = host
+        activeRemotePort = port
+
+        // Only initiator (or deterministic lower deviceId) proactively re-offers so we avoid glare
+        val myId = repository.getProfileOnce()?.deviceId ?: return
+        if (cur.direction != CallDirection.OUTGOING && myId > cur.peerDeviceId) return
+
+        val settings = repository.settingsFlow.first()
+        webRtcEngine.startSession(
+            isVideoCall = cur.callType == CallType.VIDEO,
+            cameraResolution = settings.cameraResolution,
+            cameraFps = settings.cameraFps,
+            adaptiveBitrate = settings.adaptiveBitrateEnabled,
+            noiseSuppression = settings.noiseSuppressionEnabled,
+            isInitiator = true
+        )
+        val offerSdp = webRtcEngine.createOffer(waitForFullIce = false, isVideoCall = cur.callType == CallType.VIDEO)
+            ?: return
+        localSignaling.sendCallOffer(
+            host = host,
+            port = port,
+            callId = cur.callId,
+            callType = cur.callType,
+            offerSdp = offerSdp,
+            targetDeviceId = cur.peerDeviceId,
+            targetPublicKey = cur.peerPublicKeyBase64,
+            isRejoin = true
+        )
+    }
+
+    private fun persistActiveRecoverySnapshot() {
+        val cur = _callState.value
+        val host = activeRemoteHost ?: return
+        val port = activeRemotePort
+        if (cur.isServerlessQrSession || cur.callId.isBlank() || cur.peerDeviceId.isBlank() || host.isBlank() || port <= 0) {
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            repository.saveActiveCallRecovery(
+                ActiveCallRecoverySnapshot(
+                    callId = cur.callId,
+                    peerDeviceId = cur.peerDeviceId,
+                    peerUsername = cur.peerUsername,
+                    callType = cur.callType,
+                    hostAddress = host,
+                    port = port,
+                    savedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     private fun finalizeCall(
@@ -994,11 +1287,17 @@ class CallSessionCoordinator(
         timerJob = null
         telemetryJob?.cancel()
         telemetryJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
         outgoingTransferJob?.cancel()
         outgoingTransferJob = null
         incomingInCallBuffers.clear()
         outgoingPendingFiles.clear()
         pendingIncomingOffer = null
+
+        scope.launch(Dispatchers.IO) {
+            repository.clearActiveCallRecovery()
+        }
 
         CallNotificationManager.cancelIncomingNotification(context)
         CallForegroundService.stop(context)
@@ -1011,7 +1310,9 @@ class CallSessionCoordinator(
                     host = host,
                     port = port,
                     callId = cur.callId,
-                    rejected = status == CallStatus.DECLINED
+                    rejected = status == CallStatus.DECLINED,
+                    targetDeviceId = cur.peerDeviceId,
+                    targetPublicKey = cur.peerPublicKeyBase64
                 )
             }
         }
@@ -1043,13 +1344,14 @@ class CallSessionCoordinator(
             _callState.value = cur.copy(
                 phase = CallPhase.ENDED,
                 endReasonMessage = endNotice,
+                reconnectSecondsRemaining = 0,
                 isLocalScreenSharing = false,
                 activeInCallTransfer = null,
                 pendingFileOffer = null,
                 inCallPopupMedia = null
             )
             scope.launch {
-                delay(2400L)
+                delay(2600L)
                 if (sessionGeneration.get() == gen && _callState.value.phase == CallPhase.ENDED) {
                     _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
                 }
@@ -1062,9 +1364,14 @@ class CallSessionCoordinator(
     private fun startTimer() {
         timerJob?.cancel()
         timerJob = scope.launch {
+            var tick = 0
             while (_callState.value.phase == CallPhase.CONNECTED) {
                 delay(1000L)
                 _callState.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1L) }
+                tick++
+                if (tick % 5 == 0) {
+                    persistActiveRecoverySnapshot()
+                }
             }
         }
     }
@@ -1147,6 +1454,7 @@ class CallSessionCoordinator(
             return
         }
         val statusLabel = when {
+            cur.phase == CallPhase.RECONNECTING -> "Reconnecting… (${cur.reconnectSecondsRemaining}s)"
             includeMediaProjection -> "Sharing Screen • Encrypted"
             cur.phase == CallPhase.OUTGOING_RINGING -> "Ringing…"
             cur.phase == CallPhase.CONNECTING -> "Securing E2EE link…"

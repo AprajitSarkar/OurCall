@@ -118,19 +118,23 @@ object InviteCodeCodec {
 
     fun generateQrBitmap(content: String, sizePx: Int = 720): Bitmap? {
         return try {
+            val ecLevel = if (content.length > 400) ErrorCorrectionLevel.L else ErrorCorrectionLevel.M
             val hints = mapOf(
-                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.L,
-                EncodeHintType.MARGIN to 2,
+                EncodeHintType.ERROR_CORRECTION to ecLevel,
+                EncodeHintType.MARGIN to 3,
                 EncodeHintType.CHARACTER_SET to "UTF-8"
             )
             val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
-            val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            val pixels = IntArray(sizePx * sizePx)
             for (y in 0 until sizePx) {
+                val offset = y * sizePx
                 for (x in 0 until sizePx) {
-                    bitmap.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
+                    pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
                 }
             }
-            bitmap
+            Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
+            }
         } catch (_: Exception) {
             null
         }

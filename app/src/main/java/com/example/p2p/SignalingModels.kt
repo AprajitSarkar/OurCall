@@ -35,10 +35,12 @@ data class ActiveRoomLobby(
     val roomCode: String,
     val hostDeviceId: String,
     val hostUsername: String,
-    val participants: List<RoomParticipant> = emptyList()
+    val participants: List<RoomParticipant> = emptyList(),
+    val roomQrUri: String = ""
 )
 
 enum class SignalType {
+    ENCRYPTED_ENVELOPE,
     HELLO,
     HELLO_ACK,
     FRIEND_REQUEST,
@@ -91,5 +93,6 @@ data class IncomingLanCallOffer(
     val callerHost: String,
     val callerPort: Int,
     val offerSdp: String,
-    val dtlsFingerprint: String
+    val dtlsFingerprint: String,
+    val isRejoin: Boolean = false
 )

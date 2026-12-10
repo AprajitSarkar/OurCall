@@ -1,0 +1,425 @@
+package com.example.update
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.BuildConfig
+import com.example.MainActivity
+import com.example.R
+import com.example.data.PulseCallRepository
+import com.example.diagnostics.AppDiagnosticsLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
+
+data class GitHubReleaseInfo(
+    val releaseKey: String,
+    val repoSlug: String,
+    val title: String,
+    val tagName: String,
+    val buildNumber: Int,
+    val releaseNotes: String,
+    val releasePageUrl: String,
+    val apkDownloadUrl: String?,
+    val apkSizeBytes: Long,
+    val publishedAtIso: String,
+    val publishedAtMillis: Long
+)
+
+data class UpdateUiState(
+    val isChecking: Boolean = false,
+    val availableUpdate: GitHubReleaseInfo? = null,
+    val shouldPromptScreen: Boolean = false,
+    val lastCheckedMillis: Long = 0L,
+    val statusMessage: String = ""
+)
+
+/**
+ * Play-Policy compliant GitHub Releases background update detector for OurCall.
+ *
+ * - Queries ONLY the public GitHub Releases HTTPS API (`api.github.com/repos/{owner}/{repo}/releases/latest`).
+ * - Never requests `REQUEST_INSTALL_PACKAGES` and never downloads or executes APK binaries inside the app.
+ * - When a newer build is detected in the background, surfaces an in-app Update Screen and notification
+ *   that opens the verified GitHub Release URL externally via `Intent.ACTION_VIEW`.
+ */
+class GitHubUpdateManager(
+    private val context: Context,
+    private val repository: PulseCallRepository
+) {
+    companion object {
+        const val EXTRA_OPEN_UPDATE = "ourcall_open_update_screen"
+        private const val CHANNEL_UPDATES = "ourcall_app_updates"
+        private const val NOTIFICATION_ID_UPDATE = 4901
+        private const val BACKGROUND_POLL_INTERVAL_MS = 15L * 60L * 1000L // 15 minutes
+        private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+        private val BUILD_NUMBER_REGEX = Regex("build:(\\d+)", RegexOption.IGNORE_CASE)
+        private val VERSION_BUILD_REGEX = Regex("v?\\d+\\.\\d+\\.(\\d+)")
+
+        fun normalizeRepoSlug(raw: String): String {
+            val trimmed = raw.trim()
+                .removePrefix("https://github.com/")
+                .removePrefix("http://github.com/")
+                .removePrefix("github.com/")
+                .removeSuffix(".git")
+                .trim('/')
+            val parts = trimmed.split("/").filter { it.isNotBlank() }
+            return if (parts.size >= 2) "${parts[0]}/${parts[1]}" else trimmed
+        }
+
+        fun isValidRepoSlug(raw: String): Boolean {
+            return REPO_SLUG_REGEX.matches(normalizeRepoSlug(raw))
+        }
+
+        fun isVerifiedGitHubUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            val lower = url.trim().lowercase(Locale.US)
+            return lower.startsWith("https://github.com/") ||
+                lower.startsWith("https://objects.githubusercontent.com/") ||
+                lower.startsWith("https://release-assets.githubusercontent.com/")
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var monitorJob: Job? = null
+    private var lastNotifiedReleaseKey: String? = null
+
+    private val _state = MutableStateFlow(UpdateUiState())
+    val state: StateFlow<UpdateUiState> = _state.asStateFlow()
+
+    fun startBackgroundMonitoring() {
+        if (monitorJob?.isActive == true) return
+        ensureNotificationChannel()
+        monitorJob = scope.launch {
+            // Brief startup delay so UI settles smoothly on launch
+            delay(3500L)
+            while (isActive) {
+                val settings = repository.settingsFlow.first()
+                if (settings.autoCheckUpdates && isValidRepoSlug(settings.githubRepoSlug)) {
+                    checkForUpdatesInternal(manual = false)
+                }
+                delay(BACKGROUND_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    fun checkNow(onResult: ((String) -> Unit)? = null) {
+        scope.launch {
+            val message = checkForUpdatesInternal(manual = true)
+            if (onResult != null) {
+                withContext(Dispatchers.Main.immediate) { onResult(message) }
+            }
+        }
+    }
+
+    fun openUpdateScreen() {
+        if (_state.value.availableUpdate != null) {
+            _state.update { it.copy(shouldPromptScreen = true) }
+        }
+    }
+
+    fun dismissPromptForNow() {
+        _state.update { it.copy(shouldPromptScreen = false) }
+    }
+
+    fun skipCurrentUpdate() {
+        val current = _state.value.availableUpdate ?: return
+        scope.launch {
+            repository.setSkippedUpdateId(current.releaseKey)
+            _state.update {
+                it.copy(
+                    shouldPromptScreen = false,
+                    statusMessage = "Skipped ${current.title}"
+                )
+            }
+        }
+    }
+
+    /**
+     * Opens the verified GitHub Release / APK download page in the system browser
+     * using `Intent.ACTION_VIEW` (Play-Policy compliant external link flow).
+     */
+    fun openExternalReleaseUrl(context: Context, release: GitHubReleaseInfo): Boolean {
+        val targetUrl = release.apkDownloadUrl?.takeIf { isVerifiedGitHubUrl(it) }
+            ?: release.releasePageUrl.takeIf { isVerifiedGitHubUrl(it) }
+            ?: return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("Updates", "Failed to open GitHub release URL", e)
+            false
+        }
+    }
+
+    private suspend fun checkForUpdatesInternal(manual: Boolean): String {
+        val settings = repository.settingsFlow.first()
+        val slug = normalizeRepoSlug(settings.githubRepoSlug)
+        if (!REPO_SLUG_REGEX.matches(slug)) {
+            val msg = "Link your GitHub repo (owner/repo) in Settings to check for updates."
+            if (manual) {
+                _state.update { it.copy(isChecking = false, statusMessage = msg) }
+            }
+            return msg
+        }
+
+        _state.update { it.copy(isChecking = true) }
+        return try {
+            val release = fetchLatestRelease(slug)
+            val now = System.currentTimeMillis()
+            if (release == null) {
+                val msg = "No GitHub releases published yet for $slug"
+                _state.update {
+                    it.copy(
+                        isChecking = false,
+                        lastCheckedMillis = now,
+                        statusMessage = msg
+                    )
+                }
+                return msg
+            }
+
+            val isNewer = isRemoteReleaseNewer(release)
+            val isSkipped = !manual && settings.skippedUpdateId == release.releaseKey
+
+            if (isNewer) {
+                val shouldPop = manual || !isSkipped
+                _state.update {
+                    it.copy(
+                        isChecking = false,
+                        availableUpdate = release,
+                        shouldPromptScreen = shouldPop,
+                        lastCheckedMillis = now,
+                        statusMessage = "New update available: ${release.title}"
+                    )
+                }
+                if (!manual && !isSkipped && lastNotifiedReleaseKey != release.releaseKey) {
+                    lastNotifiedReleaseKey = release.releaseKey
+                    postUpdateNotification(release)
+                }
+                "Update available: ${release.title}"
+            } else {
+                val msg = "You're up to date (Build #${BuildConfig.OURCALL_BUILD_NUMBER})"
+                _state.update {
+                    it.copy(
+                        isChecking = false,
+                        availableUpdate = null,
+                        shouldPromptScreen = false,
+                        lastCheckedMillis = now,
+                        statusMessage = msg
+                    )
+                }
+                msg
+            }
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("Updates", "GitHub update check failed", e, "repo=$slug")
+            val msg = "Unable to reach GitHub right now (offline or rate-limited)"
+            _state.update {
+                it.copy(
+                    isChecking = false,
+                    statusMessage = if (manual) msg else it.statusMessage
+                )
+            }
+            msg
+        }
+    }
+
+    private fun fetchLatestRelease(repoSlug: String): GitHubReleaseInfo? {
+        val latestJson = requestGitHubJson("https://api.github.com/repos/$repoSlug/releases/latest")
+        val releaseObj = if (latestJson != null && latestJson.trimStart().startsWith("{")) {
+            JSONObject(latestJson)
+        } else {
+            val listJson = requestGitHubJson("https://api.github.com/repos/$repoSlug/releases?per_page=1")
+                ?: return null
+            val arr = JSONArray(listJson)
+            if (arr.length() == 0) return null
+            arr.getJSONObject(0)
+        }
+
+        val htmlUrl = releaseObj.optString("html_url", "")
+        if (!isVerifiedGitHubUrl(htmlUrl)) return null
+
+        val tagName = releaseObj.optString("tag_name", "latest")
+        val title = releaseObj.optString("name", "").ifBlank { "OurCall $tagName" }
+        val body = releaseObj.optString("body", "").trim()
+        val publishedIso = releaseObj.optString("published_at", "")
+
+        var apkUrl: String? = null
+        var apkSize = 0L
+        var assetUpdatedIso = publishedIso
+        val assets = releaseObj.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name", "")
+                val downloadUrl = asset.optString("browser_download_url", "")
+                if (name.endsWith(".apk", ignoreCase = true) && isVerifiedGitHubUrl(downloadUrl)) {
+                    apkUrl = downloadUrl
+                    apkSize = asset.optLong("size", 0L)
+                    assetUpdatedIso = asset.optString("updated_at", publishedIso).ifBlank { publishedIso }
+                    break
+                }
+            }
+        }
+
+        val parsedBuild = parseBuildNumber(title, body, tagName)
+        val publishedMs = parseIso8601Millis(assetUpdatedIso).takeIf { it > 0L }
+            ?: parseIso8601Millis(publishedIso)
+        val releaseKey = "${tagName}_${parsedBuild}_${assetUpdatedIso}"
+
+        return GitHubReleaseInfo(
+            releaseKey = releaseKey,
+            repoSlug = repoSlug,
+            title = title,
+            tagName = tagName,
+            buildNumber = parsedBuild,
+            releaseNotes = body.ifBlank { "New OurCall release published on GitHub." },
+            releasePageUrl = htmlUrl,
+            apkDownloadUrl = apkUrl,
+            apkSizeBytes = apkSize,
+            publishedAtIso = assetUpdatedIso,
+            publishedAtMillis = publishedMs
+        )
+    }
+
+    private fun requestGitHubJson(urlStr: String): String? {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "OurCall-Android/${BuildConfig.VERSION_NAME}")
+        }
+        return try {
+            val code = conn.responseCode
+            if (code in 200..299) {
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                null
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parseBuildNumber(title: String, body: String, tagName: String): Int {
+        BUILD_NUMBER_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        VERSION_BUILD_REGEX.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        VERSION_BUILD_REGEX.find(tagName)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        return 0
+    }
+
+    private fun isRemoteReleaseNewer(remote: GitHubReleaseInfo): Boolean {
+        val localBuild = BuildConfig.OURCALL_BUILD_NUMBER
+        if (remote.buildNumber > 0) {
+            if (remote.buildNumber > localBuild) return true
+            if (remote.buildNumber < localBuild) return false
+        }
+        // Fallback when release uses a static tag like "latest" without a build number:
+        // compare release upload timestamp against this app's installation/update time (+2 min grace)
+        val installedAt = getInstalledUpdateTimeMillis()
+        return remote.publishedAtMillis > installedAt + 120_000L
+    }
+
+    private fun getInstalledUpdateTimeMillis(): Long {
+        return try {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            pkgInfo.lastUpdateTime
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun parseIso8601Millis(iso: String): Long {
+        if (iso.isBlank()) return 0L
+        return try {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            fmt.parse(iso)?.time ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val channel = NotificationChannel(
+                CHANNEL_UPDATES,
+                "App Updates",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Notifies when a new OurCall release is published on GitHub"
+            }
+            mgr.createNotificationChannel(channel)
+        }
+    }
+
+    private fun postUpdateNotification(release: GitHubReleaseInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_UPDATE, true)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            NOTIFICATION_ID_UPDATE,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_UPDATES)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("OurCall Update Available")
+            .setContentText("${release.title} is ready on GitHub. Tap to view & install.")
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_UPDATE, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+}

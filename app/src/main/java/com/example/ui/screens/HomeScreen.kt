@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -8,9 +7,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -62,6 +63,9 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.QrCode2
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -70,6 +74,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -93,8 +98,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -120,11 +125,12 @@ import com.example.ui.InviteSessionUiState
 import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
+import com.example.ui.components.OurCallBitmapCache
 import com.example.ui.components.springPressScale
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.OnlinePulseGreen
+import com.example.ui.theme.OurCallWallpaperCanvas
 import kotlinx.coroutines.launch
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -170,6 +176,7 @@ fun HomeScreen(
     onAcceptScannedOffer: () -> Unit,
     onDismissScannedOffer: () -> Unit,
     onResetInvite: () -> Unit,
+    onDeleteCallRecords: (List<String>) -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
@@ -352,17 +359,19 @@ fun HomeScreen(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 700.dp
 
+        OurCallWallpaperCanvas(modifier = Modifier.fillMaxSize())
+
         Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
+            containerColor = Color.Transparent,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             contentWindowInsets = WindowInsets.navigationBars,
             topBar = {
-                Column(modifier = Modifier.background(MaterialTheme.colorScheme.background)) {
+                Column(modifier = Modifier.background(MaterialTheme.colorScheme.background.copy(alpha = 0.88f))) {
                     CustomAppStatusRow()
                     TopAppBar(
                         windowInsets = WindowInsets(0, 0, 0, 0),
                         colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background
+                            containerColor = Color.Transparent
                         ),
                         title = {
                             val headerTitle = when (selectedTab) {
@@ -513,14 +522,11 @@ fun HomeScreen(
                         1 -> GroupedCallHistoryPane(
                             records = callHistory,
                             friends = friends,
-                            onRedial = { record ->
-                                val friend = friends.firstOrNull { it.friendDeviceId == record.friendDeviceId }
-                                if (friend != null) {
-                                    if (record.callType == CallType.VIDEO.name) onVideoCall(friend) else onVoiceCall(friend)
-                                } else {
-                                    onShowMessage("Reconnect with ${record.friendUsername} first")
-                                }
-                            }
+                            onVoiceCallFriend = onVoiceCall,
+                            onVideoCallFriend = onVideoCall,
+                            onOpenChatFriend = onOpenChat,
+                            onDeleteCallRecords = onDeleteCallRecords,
+                            onShowMessage = onShowMessage
                         )
                         else -> ConnectPeerPane(
                             discoveredPeers = discoveredPeers.values.toList(),
@@ -534,6 +540,8 @@ fun HomeScreen(
                             onOpenQrScanner = { showFullQrScanner = true },
                             onCreateRoom = onCreateRoom,
                             onJoinRoom = onJoinRoom,
+                            onOpenChat = onOpenChat,
+                            onVideoCall = onVideoCall,
                             onSendFriendRequest = onSendFriendRequest,
                             onGenerateInvite = onGenerateInvite,
                             onSubmitInviteCode = onSubmitInviteCode,
@@ -606,7 +614,7 @@ private fun WhatsAppFriendsPane(
             if (nearbyStrangers.isNotEmpty()) {
                 item(key = "nearby_header") {
                     Text(
-                        text = "NEARBY ON WI-FI",
+                        text = "LOCAL NETWORK FOUND",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp),
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 6.dp)
@@ -632,7 +640,7 @@ private fun WhatsAppFriendsPane(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (peer.pairCode.isNotBlank()) "Online nearby • Code ${peer.pairCode}" else "Online nearby",
+                                text = if (peer.pairCode.isNotBlank()) "Same network • Offline ready • Code ${peer.pairCode}" else "Same network • Offline ready",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -834,19 +842,13 @@ private fun PeerRow(
                         )
                     }
 
-                    // Inline mini photo thumbnail when latest message is an image (non view-once)
+                    // Inline mini photo thumbnail cached via LruCache for smooth 120Hz scrolling
                     if (latestMessage.messageType == ChatMessageType.IMAGE.name &&
                         !latestMessage.isViewOnce &&
                         !latestMessage.mediaPath.isNullOrBlank()
                     ) {
                         val thumb = remember(latestMessage.mediaPath) {
-                            runCatching {
-                                val file = File(latestMessage.mediaPath)
-                                if (file.exists()) {
-                                    val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                                    BitmapFactory.decodeFile(file.absolutePath, opts)?.asImageBitmap()
-                                } else null
-                            }.getOrNull()
+                            OurCallBitmapCache.getThumbnail(latestMessage.mediaPath, sampleSize = 8)
                         }
                         if (thumb != null) {
                             Image(
@@ -860,13 +862,21 @@ private fun PeerRow(
                         }
                     }
 
-                    val preview = when (latestMessage.messageType) {
-                        ChatMessageType.IMAGE.name -> if (latestMessage.isViewOnce) "Photo (View Once)" else latestMessage.textContent.ifBlank { "Photo" }
-                        ChatMessageType.VIDEO.name -> if (latestMessage.isViewOnce) "Video (View Once)" else latestMessage.textContent.ifBlank { "Video" }
-                        ChatMessageType.VOICE_NOTE.name -> "Voice message (${formatDuration(latestMessage.durationSeconds)})"
-                        ChatMessageType.AUDIO.name -> "Audio • ${latestMessage.fileName ?: "clip"}"
-                        ChatMessageType.FILE.name -> "File • ${latestMessage.fileName ?: "attachment"}"
-                        ChatMessageType.CALL_LOG.name -> "${latestMessage.textContent}${if (latestMessage.durationSeconds > 0) " • ${formatDuration(latestMessage.durationSeconds)}" else ""}"
+                    val preview = when {
+                        latestMessage.mediaMime.equals("image/gif", ignoreCase = true) ->
+                            latestMessage.textContent.ifBlank { "GIF" }
+                        latestMessage.messageType == ChatMessageType.IMAGE.name ->
+                            if (latestMessage.isViewOnce) "Photo (View Once)" else latestMessage.textContent.ifBlank { "Photo" }
+                        latestMessage.messageType == ChatMessageType.VIDEO.name ->
+                            if (latestMessage.isViewOnce) "Video (View Once)" else latestMessage.textContent.ifBlank { "Video" }
+                        latestMessage.isVoiceNote || latestMessage.messageType == ChatMessageType.VOICE_NOTE.name ->
+                            "Voice note (${formatDuration(latestMessage.durationSeconds)})"
+                        latestMessage.messageType == ChatMessageType.AUDIO.name ->
+                            "Audio • ${latestMessage.fileName ?: "track"}"
+                        latestMessage.messageType == ChatMessageType.FILE.name ->
+                            "File • ${latestMessage.fileName ?: "attachment"}"
+                        latestMessage.messageType == ChatMessageType.CALL_LOG.name ->
+                            "${latestMessage.textContent}${if (latestMessage.durationSeconds > 0) " • ${formatDuration(latestMessage.durationSeconds)}" else ""}"
                         else -> latestMessage.textContent
                     }
                     Text(
@@ -988,18 +998,31 @@ private fun InlineSearchPill(
 
 /**
  * Collapsible contact-grouped call history:
- * - Single-call contacts show directly
- * - Multi-call contacts collapse by default -> tap expands latest 3 -> "View all" drills down to full contact log
+ * - Single tap opens a sleek action sheet (Video Call, Audio Call, Message)
+ * - Long-press enters multi-select mode with Select All & Delete confirmation (no always-visible Clear button)
  */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun GroupedCallHistoryPane(
     records: List<CallRecordEntity>,
     friends: List<FriendEntity>,
-    onRedial: (CallRecordEntity) -> Unit
+    onVoiceCallFriend: (FriendEntity) -> Unit,
+    onVideoCallFriend: (FriendEntity) -> Unit,
+    onOpenChatFriend: (FriendEntity) -> Unit,
+    onDeleteCallRecords: (List<String>) -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     val timeFormatter = remember { SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()) }
     var expandedContactIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var drilldownGroup by remember { mutableStateOf<CallHistoryGroup?>(null) }
+    var actionSheetRecord by remember { mutableStateOf<CallRecordEntity?>(null) }
+    var selectedCallIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val inSelectionMode = selectedCallIds.isNotEmpty()
+    if (inSelectionMode) {
+        BackHandler { selectedCallIds = emptySet() }
+    }
 
     val groups = remember(records) {
         records
@@ -1015,169 +1038,418 @@ private fun GroupedCallHistoryPane(
             .sortedByDescending { it.calls.first().startedAt }
     }
 
-    if (drilldownGroup != null) {
-        val group = drilldownGroup!!
-        BackHandler { drilldownGroup = null }
-        Column(modifier = Modifier.fillMaxSize()) {
-            Row(
+    fun resolveFriend(record: CallRecordEntity): FriendEntity? {
+        return friends.firstOrNull { it.friendDeviceId == record.friendDeviceId }
+    }
+
+    fun quickRedial(record: CallRecordEntity) {
+        val friend = resolveFriend(record)
+        if (friend != null) {
+            if (record.callType == CallType.VIDEO.name) onVideoCallFriend(friend) else onVoiceCallFriend(friend)
+        } else {
+            onShowMessage("Reconnect with ${record.friendUsername} first")
+        }
+    }
+
+    // Tap Action Sheet (Video Call, Audio Call, Message)
+    actionSheetRecord?.let { rec ->
+        val friend = resolveFriend(rec)
+        ModalBottomSheet(
+            onDismissRequest = { actionSheetRecord = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                IconButton(onClick = { drilldownGroup = null }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Calls")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OurCallAvatar(username = rec.friendUsername, isOnline = false, size = 46.dp)
+                    Column {
+                        Text(
+                            text = rec.friendUsername,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "${timeFormatter.format(Date(rec.startedAt))} • ${if (rec.callType == CallType.VIDEO.name) "Video" else "Audio"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
-                OurCallAvatar(username = group.friendUsername, isOnline = false, size = 36.dp)
-                Column {
-                    Text(group.friendUsername, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
-                    Text("${group.calls.size} total calls", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HairlineDivider(startIndent = 0.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            actionSheetRecord = null
+                            if (friend != null) onVideoCallFriend(friend) else onShowMessage("Reconnect with ${rec.friendUsername} first")
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                    ) {
+                        Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Video")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            actionSheetRecord = null
+                            if (friend != null) onVoiceCallFriend(friend) else onShowMessage("Reconnect with ${rec.friendUsername} first")
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                    ) {
+                        Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Audio")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            actionSheetRecord = null
+                            if (friend != null) onOpenChatFriend(friend) else onShowMessage("Reconnect with ${rec.friendUsername} first")
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Chat")
+                    }
                 }
+                Spacer(Modifier.height(14.dp))
             }
-            HairlineDivider(startIndent = 0.dp)
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 8.dp)
+        }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Delete ${selectedCallIds.size} call log(s)?") },
+            text = {
+                Text(
+                    text = "Selected call history entries will be permanently removed from this device.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteCallRecords(selectedCallIds.toList())
+                        selectedCallIds = emptySet()
+                        showDeleteConfirm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Contextual Multi-Select Action Bar (appears only after long-pressing)
+        AnimatedVisibility(visible = inSelectionMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                itemsIndexed(group.calls, key = { _, r -> r.callId }) { idx, record ->
-                    SingleCallRow(record = record, timeFormatter = timeFormatter, onRedial = { onRedial(record) })
-                    if (idx < group.calls.lastIndex) HairlineDivider(startIndent = 78.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = { selectedCallIds = emptySet() }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Cancel selection")
+                    }
+                    Text(
+                        text = "${selectedCallIds.size} selected",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.weight(1f)
+                    )
+                    val allIds = remember(records) { records.map { it.callId }.toSet() }
+                    IconButton(
+                        onClick = {
+                            selectedCallIds = if (selectedCallIds.size == allIds.size) emptySet() else allIds
+                        }
+                    ) {
+                        Icon(Icons.Filled.SelectAll, contentDescription = "Select all")
+                    }
+                    IconButton(onClick = { showDeleteConfirm = true }) {
+                        Icon(
+                            Icons.Filled.DeleteOutline,
+                            contentDescription = "Delete selected calls",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
-        return
-    }
 
-    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        if (groups.isEmpty()) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 460.dp)
-                    .fillMaxSize()
-                    .padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(Icons.Outlined.History, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), modifier = Modifier.size(44.dp))
-                Spacer(Modifier.height(14.dp))
-                Text(stringResource(R.string.empty_calls_title), style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(6.dp))
-                Text(stringResource(R.string.empty_calls_body), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (drilldownGroup != null) {
+            val group = drilldownGroup!!
+            BackHandler { drilldownGroup = null }
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = { drilldownGroup = null }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Calls")
+                    }
+                    OurCallAvatar(username = group.friendUsername, isOnline = false, size = 36.dp)
+                    Column {
+                        Text(group.friendUsername, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+                        Text("${group.calls.size} total calls", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                HairlineDivider(startIndent = 0.dp)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 8.dp)
+                ) {
+                    itemsIndexed(group.calls, key = { _, r -> r.callId }) { idx, record ->
+                        val isSel = record.callId in selectedCallIds
+                        SingleCallRow(
+                            record = record,
+                            timeFormatter = timeFormatter,
+                            inSelectionMode = inSelectionMode,
+                            isSelected = isSel,
+                            onTap = {
+                                if (inSelectionMode) {
+                                    selectedCallIds = if (isSel) selectedCallIds - record.callId else selectedCallIds + record.callId
+                                } else {
+                                    actionSheetRecord = record
+                                }
+                            },
+                            onLongPress = {
+                                selectedCallIds = if (isSel) selectedCallIds - record.callId else selectedCallIds + record.callId
+                            },
+                            onQuickRedial = { quickRedial(record) }
+                        )
+                        if (idx < group.calls.lastIndex) HairlineDivider(startIndent = 78.dp)
+                    }
+                }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .fillMaxSize(),
-                contentPadding = PaddingValues(vertical = 8.dp)
-            ) {
-                itemsIndexed(groups, key = { _, g -> g.friendDeviceId }) { idx, group ->
-                    if (group.calls.size == 1) {
-                        SingleCallRow(record = group.calls.first(), timeFormatter = timeFormatter, onRedial = { onRedial(group.calls.first()) })
-                    } else {
-                        val isExpanded = group.friendDeviceId in expandedContactIds
-                        val latest = group.calls.first()
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        expandedContactIds = if (isExpanded) {
-                                            expandedContactIds - group.friendDeviceId
-                                        } else {
-                                            expandedContactIds + group.friendDeviceId
-                                        }
-                                    }
-                                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                OurCallAvatar(username = group.friendUsername, isOnline = false, size = 48.dp)
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = group.friendUsername,
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                                        )
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.surfaceVariant,
-                                            shape = RoundedCornerShape(50)
-                                        ) {
-                                            Text(
-                                                text = "${group.calls.size}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                    }
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        text = "Latest: ${timeFormatter.format(Date(latest.startedAt))}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Icon(
-                                    imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                    contentDescription = if (isExpanded) "Collapse" else "Expand",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .springPressScale { onRedial(latest) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (latest.callType == CallType.VIDEO.name) Icons.Filled.Videocam else Icons.Filled.Call,
-                                        contentDescription = "Redial",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(21.dp)
-                                    )
-                                }
-                            }
+            return
+        }
 
-                            AnimatedVisibility(visible = isExpanded) {
-                                Column(
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            if (groups.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 460.dp)
+                        .fillMaxSize()
+                        .padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(Icons.Outlined.History, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), modifier = Modifier.size(44.dp))
+                    Spacer(Modifier.height(14.dp))
+                    Text(stringResource(R.string.empty_calls_title), style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Text(stringResource(R.string.empty_calls_body), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .widthIn(max = 680.dp)
+                        .fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 8.dp)
+                ) {
+                    itemsIndexed(groups, key = { _, g -> g.friendDeviceId }) { idx, group ->
+                        if (group.calls.size == 1) {
+                            val rec = group.calls.first()
+                            val isSel = rec.callId in selectedCallIds
+                            SingleCallRow(
+                                record = rec,
+                                timeFormatter = timeFormatter,
+                                inSelectionMode = inSelectionMode,
+                                isSelected = isSel,
+                                onTap = {
+                                    if (inSelectionMode) {
+                                        selectedCallIds = if (isSel) selectedCallIds - rec.callId else selectedCallIds + rec.callId
+                                    } else {
+                                        actionSheetRecord = rec
+                                    }
+                                },
+                                onLongPress = {
+                                    selectedCallIds = if (isSel) selectedCallIds - rec.callId else selectedCallIds + rec.callId
+                                },
+                                onQuickRedial = { quickRedial(rec) }
+                            )
+                        } else {
+                            val isExpanded = group.friendDeviceId in expandedContactIds
+                            val latest = group.calls.first()
+                            val groupIds = group.calls.map { it.callId }.toSet()
+                            val allGroupSelected = groupIds.all { it in selectedCallIds }
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.55f))
-                                        .padding(start = 24.dp, end = 12.dp, bottom = 8.dp)
+                                        .background(
+                                            if (allGroupSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                            else Color.Transparent
+                                        )
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (inSelectionMode) {
+                                                    selectedCallIds = if (allGroupSelected) selectedCallIds - groupIds else selectedCallIds + groupIds
+                                                } else {
+                                                    expandedContactIds = if (isExpanded) {
+                                                        expandedContactIds - group.friendDeviceId
+                                                    } else {
+                                                        expandedContactIds + group.friendDeviceId
+                                                    }
+                                                }
+                                            },
+                                            onLongClick = {
+                                                selectedCallIds = if (allGroupSelected) selectedCallIds - groupIds else selectedCallIds + groupIds
+                                            }
+                                        )
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    group.calls.take(3).forEach { call ->
-                                        SingleCallRow(record = call, timeFormatter = timeFormatter, compact = true, onRedial = { onRedial(call) })
+                                    if (inSelectionMode) {
+                                        Icon(
+                                            imageVector = if (allGroupSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                            contentDescription = null,
+                                            tint = if (allGroupSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                    if (group.calls.size > 3) {
-                                        TextButton(
-                                            onClick = { drilldownGroup = group },
-                                            modifier = Modifier.align(Alignment.End)
+                                    OurCallAvatar(username = group.friendUsername, isOnline = false, size = 48.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Text("View all ${group.calls.size} calls →")
+                                            Text(
+                                                text = group.friendUsername,
+                                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                            )
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(50)
+                                            ) {
+                                                Text(
+                                                    text = "${group.calls.size}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = "Latest: ${timeFormatter.format(Date(latest.startedAt))}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                        contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(CircleShape)
+                                            .springPressScale { quickRedial(latest) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (latest.callType == CallType.VIDEO.name) Icons.Filled.Videocam else Icons.Filled.Call,
+                                            contentDescription = "Redial",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
+
+                                AnimatedVisibility(visible = isExpanded) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.55f))
+                                            .padding(start = 24.dp, end = 12.dp, bottom = 8.dp)
+                                    ) {
+                                        group.calls.take(3).forEach { call ->
+                                            val isSel = call.callId in selectedCallIds
+                                            SingleCallRow(
+                                                record = call,
+                                                timeFormatter = timeFormatter,
+                                                compact = true,
+                                                inSelectionMode = inSelectionMode,
+                                                isSelected = isSel,
+                                                onTap = {
+                                                    if (inSelectionMode) {
+                                                        selectedCallIds = if (isSel) selectedCallIds - call.callId else selectedCallIds + call.callId
+                                                    } else {
+                                                        actionSheetRecord = call
+                                                    }
+                                                },
+                                                onLongPress = {
+                                                    selectedCallIds = if (isSel) selectedCallIds - call.callId else selectedCallIds + call.callId
+                                                },
+                                                onQuickRedial = { quickRedial(call) }
+                                            )
+                                        }
+                                        if (group.calls.size > 3) {
+                                            TextButton(
+                                                onClick = { drilldownGroup = group },
+                                                modifier = Modifier.align(Alignment.End)
+                                            ) {
+                                                Text("View all ${group.calls.size} calls →")
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        if (idx < groups.lastIndex) HairlineDivider(startIndent = 78.dp)
                     }
-                    if (idx < groups.lastIndex) HairlineDivider(startIndent = 78.dp)
                 }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SingleCallRow(
     record: CallRecordEntity,
     timeFormatter: SimpleDateFormat,
     compact: Boolean = false,
-    onRedial: () -> Unit
+    inSelectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onTap: () -> Unit,
+    onLongPress: () -> Unit,
+    onQuickRedial: () -> Unit
 ) {
     val isMissedOrDeclined = record.status != CallStatus.COMPLETED.name
     val isIncoming = record.direction == CallDirection.INCOMING.name
@@ -1191,11 +1463,25 @@ private fun SingleCallRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onRedial)
+            .background(
+                if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                else Color.Transparent
+            )
+            .combinedClickable(
+                onClick = onTap,
+                onLongClick = onLongPress
+            )
             .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 8.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (inSelectionMode) {
+            Icon(
+                imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         if (!compact) {
             OurCallAvatar(username = record.friendUsername, isOnline = false, size = 48.dp)
         }
@@ -1225,19 +1511,21 @@ private fun SingleCallRow(
                 )
             }
         }
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .springPressScale(onClick = onRedial),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = if (record.callType == CallType.VIDEO.name) Icons.Filled.Videocam else Icons.Filled.Call,
-                contentDescription = "Redial",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(21.dp)
-            )
+        if (!inSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .springPressScale(onClick = onQuickRedial),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (record.callType == CallType.VIDEO.name) Icons.Filled.Videocam else Icons.Filled.Call,
+                    contentDescription = "Redial",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(21.dp)
+                )
+            }
         }
     }
 }

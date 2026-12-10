@@ -29,7 +29,12 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -64,19 +70,23 @@ import com.example.ui.components.DynamicIslandCallOverlay
 import com.example.ui.components.DynamicIslandMode
 import com.example.ui.components.HighRefreshRateHelper
 import com.example.ui.screens.ActiveCallScreen
+import com.example.ui.screens.AppUpdateScreen
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.DiagnosticsLogsScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.RoomLobbyScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.PulseCallTheme
+import com.example.update.GitHubUpdateManager
 import kotlinx.coroutines.launch
 
 const val ROUTE_SPLASH = "splash"
 const val ROUTE_ONBOARDING = "onboarding"
 const val ROUTE_HOME = "home"
 const val ROUTE_SETTINGS = "settings"
+const val ROUTE_DIAGNOSTICS = "diagnostics"
 const val ROUTE_CHAT = "chat/{peerId}"
 const val ROUTE_ROOM = "room"
 
@@ -110,7 +120,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            PulseCallTheme(themeMode = settings.themeMode) {
+            PulseCallTheme(
+                themeMode = settings.themeMode,
+                themePreset = settings.themePreset,
+                backgroundStyle = settings.backgroundStyle,
+                surfaceTransparency = settings.surfaceTransparency
+            ) {
                 OurCallRoot(
                     viewModel = vm,
                     maxRefreshRateHz = maxRefreshRateHz,
@@ -134,6 +149,9 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         if (intent.getBooleanExtra(CallNotificationManager.EXTRA_OPEN_CALL, false)) {
             expandCallIntentSignal++
+        }
+        if (intent.getBooleanExtra(GitHubUpdateManager.EXTRA_OPEN_UPDATE, false)) {
+            (application as? PulseCallApp)?.updateManager?.openUpdateScreen()
         }
         val chatPeer = intent.getStringExtra(CallNotificationManager.EXTRA_CHAT_PEER_ID)
         if (!chatPeer.isNullOrBlank()) {
@@ -231,6 +249,8 @@ private fun OurCallRoot(
     val myPairQrUri by viewModel.myPairQrUri.collectAsStateWithLifecycle()
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
+    val activeCallRecovery by viewModel.activeCallRecovery.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val inviteState by viewModel.inviteUiState.collectAsStateWithLifecycle()
 
     // Navigate automatically to RoomLobbyScreen when creating or joining a Room
@@ -298,7 +318,8 @@ private fun OurCallRoot(
                     isIslandExpandedControls = false
                 }
             }
-            CallPhase.CONNECTED -> Unit
+            CallPhase.CONNECTED,
+            CallPhase.RECONNECTING -> Unit
         }
         previousPhase = activeCall.phase
     }
@@ -372,6 +393,46 @@ private fun OurCallRoot(
 
     val shouldShowFullCallScreen = isCallPresentable && (!isCallInDynamicIsland || isInPipMode)
     val shouldShowDynamicIsland = isCallPresentable && isCallInDynamicIsland && !isInPipMode
+
+    // Process-kill 60-second Call Rejoin prompt
+    val recoverySnapshot = activeCallRecovery
+    val canOfferRecoveryRejoin = recoverySnapshot != null &&
+        activeCall.phase == CallPhase.IDLE &&
+        (System.currentTimeMillis() - recoverySnapshot.savedAtMillis) in 0L..60_000L
+
+    if (canOfferRecoveryRejoin && recoverySnapshot != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.declineRecoveredCall(recoverySnapshot) },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Rejoin call with @${recoverySnapshot.peerUsername}?") },
+            text = {
+                Text(
+                    "Your ${if (recoverySnapshot.callType == CallType.VIDEO) "video" else "voice"} call was interrupted when OurCall closed. Rejoin now before the 60-second window expires?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        runWithCallPermissions(needsCamera = recoverySnapshot.callType == CallType.VIDEO) {
+                            viewModel.rejoinRecoveredCall(recoverySnapshot)
+                        }
+                    },
+                    modifier = Modifier.testTag("rejoin_recovered_call_button")
+                ) {
+                    Text("Rejoin Call")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.declineRecoveredCall(recoverySnapshot) },
+                    modifier = Modifier.testTag("decline_recovered_call_button")
+                ) {
+                    Text("Decline")
+                }
+            }
+        )
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         NavHost(
@@ -485,6 +546,7 @@ private fun OurCallRoot(
                     },
                     onDismissScannedOffer = viewModel::dismissPendingInviteOffer,
                     onResetInvite = viewModel::resetInviteSession,
+                    onDeleteCallRecords = viewModel::deleteCallRecords,
                     onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
                 )
             }
@@ -532,6 +594,8 @@ private fun OurCallRoot(
                         },
                         onCancelTransfer = viewModel::cancelMediaTransfer,
                         onConsumeViewOnce = viewModel::consumeViewOnce,
+                        onDeleteMessages = viewModel::deleteChatMessages,
+                        onOpenThemeSettings = { navController.navigate(ROUTE_SETTINGS) },
                         onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
                     )
                 } else {
@@ -584,7 +648,23 @@ private fun OurCallRoot(
                     onScreenShareFpsChanged = viewModel::setScreenShareFps,
                     onAdaptiveBitrateChanged = viewModel::setAdaptiveBitrateEnabled,
                     onThemeModeChanged = viewModel::setThemeMode,
+                    onThemePresetChanged = viewModel::setThemePreset,
+                    onBackgroundStyleChanged = viewModel::setBackgroundStyle,
+                    onSurfaceTransparencyChanged = viewModel::setSurfaceTransparency,
+                    updateState = updateState,
+                    onGithubRepoSlugChanged = viewModel::setGithubRepoSlug,
+                    onAutoCheckUpdatesChanged = viewModel::setAutoCheckUpdates,
+                    onCheckUpdatesNow = viewModel::checkForUpdatesNow,
+                    onOpenUpdateScreen = viewModel::openUpdateScreen,
+                    onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
                     onTriggerRecoveryScan = viewModel::triggerRecoveryScan
+                )
+            }
+
+            composable(ROUTE_DIAGNOSTICS) {
+                DiagnosticsLogsScreen(
+                    onBack = { navController.popBackStack() },
+                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
                 )
             }
         }
@@ -674,6 +754,31 @@ private fun OurCallRoot(
                 onToggleSpeaker = viewModel.callCoordinator::toggleSpeaker,
                 onEndCall = viewModel.callCoordinator::endActiveCall
             )
+        }
+
+        // Automatic GitHub Update Available Screen Overlay (never interrupts active calls or PiP)
+        val detectedRelease = updateState.availableUpdate
+        val showUpdateOverlay = updateState.shouldPromptScreen &&
+            detectedRelease != null &&
+            activeCall.phase == CallPhase.IDLE &&
+            !isInPipMode &&
+            profile != null
+
+        AnimatedVisibility(
+            visible = showUpdateOverlay,
+            enter = fadeIn(tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240)),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180))
+        ) {
+            if (detectedRelease != null) {
+                AppUpdateScreen(
+                    release = detectedRelease,
+                    onOpenGitHubInstall = {
+                        viewModel.launchExternalGitHubUpdate(context, detectedRelease)
+                    },
+                    onRemindLater = viewModel::dismissUpdatePrompt,
+                    onSkipVersion = viewModel::skipAvailableUpdate
+                )
+            }
         }
     }
 }

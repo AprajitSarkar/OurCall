@@ -20,16 +20,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SyncLock
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -37,19 +47,28 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -57,17 +76,25 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.R
 import com.example.crypto.CryptoManager
+import com.example.data.local.AppBackgroundStyle
+import com.example.data.local.AppThemePreset
 import com.example.data.local.FpsOption
 import com.example.data.local.LocalProfileEntity
 import com.example.data.local.ResolutionOption
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
+import com.example.diagnostics.AppDiagnosticsLogger
 import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.OnlinePulseGreen
+import com.example.ui.theme.OurCallWallpaperCanvas
+import com.example.update.GitHubUpdateManager
+import com.example.update.UpdateUiState
 import com.example.webrtc.CameraCapabilityHelper
 import kotlin.math.roundToInt
 
@@ -95,43 +122,106 @@ fun SettingsScreen(
     onScreenShareFpsChanged: (FpsOption) -> Unit,
     onAdaptiveBitrateChanged: (Boolean) -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
+    onThemePresetChanged: (AppThemePreset) -> Unit = {},
+    onBackgroundStyleChanged: (AppBackgroundStyle) -> Unit = {},
+    onSurfaceTransparencyChanged: (Float) -> Unit = {},
+    updateState: UpdateUiState = UpdateUiState(),
+    onGithubRepoSlugChanged: (String) -> Unit = {},
+    onAutoCheckUpdatesChanged: (Boolean) -> Unit = {},
+    onCheckUpdatesNow: () -> Unit = {},
+    onOpenUpdateScreen: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
     onTriggerRecoveryScan: () -> Unit
 ) {
     val context = LocalContext.current
     val deviceCaps = remember(context) { CameraCapabilityHelper.queryDeviceCapabilities(context) }
+    val diagnosticsCount = remember(context) { AppDiagnosticsLogger.loadEntries(context).size }
+    var showGitHubRepoDialog by remember { mutableStateOf(false) }
+    var repoInput by remember(settings.githubRepoSlug) { mutableStateOf(settings.githubRepoSlug) }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.navigationBars,
-        topBar = {
-            Column {
-                CustomAppStatusRow()
-                TopAppBar(
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background
-                    ),
-                    title = {
-                        Text(
-                            text = stringResource(R.string.settings_title),
-                            style = MaterialTheme.typography.titleLarge
-                        )
+    if (showGitHubRepoDialog) {
+        val normalized = GitHubUpdateManager.normalizeRepoSlug(repoInput)
+        val isValid = repoInput.isBlank() || GitHubUpdateManager.isValidRepoSlug(repoInput)
+        AlertDialog(
+            onDismissRequest = { showGitHubRepoDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Link GitHub Repository") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Enter your GitHub repository (e.g. username/OurCall or full GitHub URL). OurCall checks its latest Release automatically in the background.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = repoInput,
+                        onValueChange = { repoInput = it },
+                        singleLine = true,
+                        label = { Text("owner/repo") },
+                        placeholder = { Text("username/OurCall") },
+                        isError = !isValid,
+                        supportingText = if (!isValid) {
+                            { Text("Use format owner/repo (e.g. aprajit/OurCall)") }
+                        } else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("github_repo_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = isValid,
+                    onClick = {
+                        onGithubRepoSlugChanged(normalized)
+                        showGitHubRepoDialog = false
                     },
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onBack,
-                            modifier = Modifier.testTag("settings_back_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Navigate back"
-                            )
-                        }
-                    }
-                )
+                    modifier = Modifier.testTag("save_github_repo_button")
+                ) {
+                    Text("Save & Check")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGitHubRepoDialog = false }) { Text("Cancel") }
             }
-        }
-    ) { innerPadding ->
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        OurCallWallpaperCanvas(modifier = Modifier.fillMaxSize())
+
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets.navigationBars,
+            topBar = {
+                Column(modifier = Modifier.background(MaterialTheme.colorScheme.background.copy(alpha = 0.88f))) {
+                    CustomAppStatusRow()
+                    TopAppBar(
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent
+                        ),
+                        title = {
+                            Text(
+                                text = stringResource(R.string.settings_title),
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                        },
+                        navigationIcon = {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier.testTag("settings_back_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Navigate back"
+                                )
+                            }
+                        }
+                    )
+                }
+            }
+        ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -356,7 +446,7 @@ fun SettingsScreen(
                     FullHairline()
                 }
 
-                // Section: Appearance
+                // Section: Live Themes, Wallpapers & Surface Transparency
                 item {
                     SectionLabel(stringResource(R.string.settings_appearance_section))
                     SingleChoiceSegmentedButtonRow(
@@ -374,8 +464,227 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Live Color Theme", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AppThemePreset.entries.forEach { preset ->
+                                FilterChip(
+                                    selected = settings.themePreset == preset,
+                                    onClick = { onThemePresetChanged(preset) },
+                                    leadingIcon = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(preset.accentHex))
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = preset.label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary
+                                    )
+                                )
+                            }
+                        }
+
+                        Text("Wallpaper Style", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AppBackgroundStyle.entries.forEach { style ->
+                                QualityFilterChip(
+                                    label = style.label,
+                                    selected = settings.backgroundStyle == style,
+                                    onClick = { onBackgroundStyleChanged(style) }
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Surface Transparency",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                "${(settings.surfaceTransparency * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = MonoFontFamily,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Slider(
+                            value = settings.surfaceTransparency.coerceIn(0.70f, 1.0f),
+                            onValueChange = { onSurfaceTransparencyChanged(it) },
+                            valueRange = 0.70f..1.0f,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("surface_transparency_slider")
+                        )
+                    }
+                    FullHairline()
+                }
+
+                // Section: App Updates (GitHub Releases)
+                item {
+                    SectionLabel("APP UPDATES (GITHUB)")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                repoInput = settings.githubRepoSlug
+                                showGitHubRepoDialog = true
+                            }
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("link_github_repo_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Link,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "Linked GitHub Repository", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = settings.githubRepoSlug.ifBlank { "Tap to link owner/repo (auto-linked on GitHub builds)" },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = if (settings.githubRepoSlug.isNotBlank()) MonoFontFamily else null,
+                                color = if (settings.githubRepoSlug.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Edit GitHub repository",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HairlineDivider(startIndent = 58.dp)
+                    FlatSwitchRow(
+                        icon = Icons.Filled.CloudDownload,
+                        title = "Auto-Check Updates in Background",
+                        subtitle = "Detect new GitHub Releases automatically and show the Update Screen.",
+                        checked = settings.autoCheckUpdates,
+                        testTag = "auto_check_updates_switch",
+                        onCheckedChange = onAutoCheckUpdatesChanged
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Installed: v${BuildConfig.VERSION_NAME} (Build #${BuildConfig.OURCALL_BUILD_NUMBER} • ${BuildConfig.OURCALL_BUILD_SHA})" +
+                                if (updateState.statusMessage.isNotBlank()) "\n${updateState.statusMessage}" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = MonoFontFamily,
+                            color = if (updateState.availableUpdate != null) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onCheckUpdatesNow,
+                                enabled = !updateState.isChecking,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .testTag("check_updates_now_button")
+                            ) {
+                                if (updateState.isChecking) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Checking…")
+                                } else {
+                                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Check Now")
+                                }
+                            }
+                            if (updateState.availableUpdate != null) {
+                                Button(
+                                    onClick = onOpenUpdateScreen,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .testTag("view_available_update_button")
+                                ) {
+                                    Icon(Icons.Filled.SystemUpdate, contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Update")
+                                }
+                            }
+                        }
+                    }
+                    FullHairline()
+                }
+
+                // Section: Diagnostics & Crash Logs
+                item {
+                    SectionLabel("DIAGNOSTICS & CRASH LOGS")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenDiagnostics)
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .testTag("open_diagnostics_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.BugReport,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "Diagnostics & Crash Logs", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "$diagnosticsCount logged event(s) saved in OurCallLogs • Copy or clear anytime",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Filled.ChevronRight,
+                            contentDescription = "Open Diagnostics Logs",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
+        }
         }
     }
 }
