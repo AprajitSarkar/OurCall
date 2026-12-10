@@ -31,6 +31,7 @@ enum class ChatMessageType {
 }
 
 enum class ChatDeliveryStatus {
+    WAITING_FOR_ONLINE,
     SENDING,
     SENT,
     DELIVERED,
@@ -110,7 +111,8 @@ data class ChatMessageEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val callType: String? = null,
     val callEndAt: Long = 0L,
-    val isVoiceNote: Boolean = false
+    val isVoiceNote: Boolean = false,
+    val viewOnceDurationSeconds: Long = 0L
 )
 
 data class PeerUnreadCount(

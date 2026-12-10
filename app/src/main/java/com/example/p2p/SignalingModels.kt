@@ -10,7 +10,10 @@ data class DiscoveredPeer(
     val port: Int,
     val publicDiscoverable: Boolean,
     val pairCode: String = "",
-    val lastSeenAt: Long = System.currentTimeMillis()
+    val lastSeenAt: Long = System.currentTimeMillis(),
+    val appVersion: String = "",
+    val appVersionCode: Int = 0,
+    val githubRepoSlug: String = ""
 )
 
 data class IncomingFriendRequest(
@@ -64,7 +67,8 @@ enum class SignalType {
     CHAT_MEDIA_START,
     CHAT_MEDIA_CHUNK,
     CHAT_MEDIA_END,
-    CHAT_MEDIA_CANCEL
+    CHAT_MEDIA_CANCEL,
+    MISSED_CALL_SYNC
 }
 
 enum class InviteKind {

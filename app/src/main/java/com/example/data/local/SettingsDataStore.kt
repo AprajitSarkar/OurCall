@@ -73,7 +73,7 @@ data class ActiveCallRecoverySnapshot(
 
 data class UserSettings(
     val publicDiscoverable: Boolean = true,
-    val secureScreenEnabled: Boolean = true,
+    val secureScreenEnabled: Boolean = false,
     val noiseSuppressionEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK,
     val themePreset: AppThemePreset = AppThemePreset.OBSIDIAN_EMERALD,
@@ -125,7 +125,7 @@ class SettingsDataStore(private val context: Context) {
     val settingsFlow: Flow<UserSettings> = context.pulseSettingsDataStore.data.map { prefs ->
         UserSettings(
             publicDiscoverable = prefs[Keys.PUBLIC_DISCOVERABLE] ?: true,
-            secureScreenEnabled = prefs[Keys.SECURE_SCREEN] ?: true,
+            secureScreenEnabled = prefs[Keys.SECURE_SCREEN] ?: false,
             noiseSuppressionEnabled = prefs[Keys.NOISE_SUPPRESSION] ?: true,
             themeMode = prefs[Keys.THEME_MODE]?.let { raw ->
                 ThemeMode.entries.firstOrNull { it.name == raw }

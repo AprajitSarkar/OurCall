@@ -2,11 +2,14 @@ package com.example.webrtc
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.util.Log
 import com.example.crypto.CryptoManager
 import com.example.data.local.FpsOption
 import com.example.data.local.ResolutionOption
+import com.example.diagnostics.AppDiagnosticsLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,11 +87,13 @@ class WebRtcCallEngine(private val context: Context) {
     private val sessionSeq = AtomicInteger(0)
 
     private var factory: PeerConnectionFactory? = null
+    private var audioDeviceModule: JavaAudioDeviceModule? = null
     private var peerConnection: PeerConnection? = null
     private var dataChannel: DataChannel? = null
 
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    private var remoteAudioTrack: AudioTrack? = null
 
     private var cameraVideoSource: VideoSource? = null
     private var cameraVideoTrack: VideoTrack? = null
@@ -152,10 +157,53 @@ class WebRtcCallEngine(private val context: Context) {
             .createInitializationOptions()
         PeerConnectionFactory.initialize(initOptions)
 
+        val useHwAec = noiseSuppression && JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported()
+        val useHwNs = noiseSuppression && JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported()
+        val voiceAudioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
         val audioModule = JavaAudioDeviceModule.builder(context.applicationContext)
-            .setUseHardwareAcousticEchoCanceler(noiseSuppression)
-            .setUseHardwareNoiseSuppressor(noiseSuppression)
+            .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            .setAudioAttributes(voiceAudioAttrs)
+            .setUseHardwareAcousticEchoCanceler(useHwAec)
+            .setUseHardwareNoiseSuppressor(useHwNs)
+            .setUseStereoInput(false)
+            .setUseStereoOutput(false)
+            .setAudioRecordErrorCallback(object : JavaAudioDeviceModule.AudioRecordErrorCallback {
+                override fun onWebRtcAudioRecordInitError(errorMessage: String?) {
+                    AppDiagnosticsLogger.logError("Audio", "AudioRecord init error: $errorMessage")
+                }
+                override fun onWebRtcAudioRecordStartError(
+                    errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
+                    errorMessage: String?
+                ) {
+                    AppDiagnosticsLogger.logError("Audio", "AudioRecord start error ($errorCode): $errorMessage")
+                }
+                override fun onWebRtcAudioRecordError(errorMessage: String?) {
+                    AppDiagnosticsLogger.logError("Audio", "AudioRecord runtime error: $errorMessage")
+                }
+            })
+            .setAudioTrackErrorCallback(object : JavaAudioDeviceModule.AudioTrackErrorCallback {
+                override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
+                    AppDiagnosticsLogger.logError("Audio", "AudioTrack init error: $errorMessage")
+                }
+                override fun onWebRtcAudioTrackStartError(
+                    errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
+                    errorMessage: String?
+                ) {
+                    AppDiagnosticsLogger.logError("Audio", "AudioTrack start error ($errorCode): $errorMessage")
+                }
+                override fun onWebRtcAudioTrackError(errorMessage: String?) {
+                    AppDiagnosticsLogger.logError("Audio", "AudioTrack runtime error: $errorMessage")
+                }
+            })
             .createAudioDeviceModule()
+
+        audioDeviceModule = audioModule
+        audioModule.setSpeakerMute(false)
+        audioModule.setMicrophoneMute(false)
 
         val encoderFactory = DefaultVideoEncoderFactory(
             eglBase.eglBaseContext,
@@ -169,8 +217,6 @@ class WebRtcCallEngine(private val context: Context) {
             .setVideoEncoderFactory(encoderFactory)
             .setVideoDecoderFactory(decoderFactory)
             .createPeerConnectionFactory()
-
-        audioModule.release()
     }
 
     fun startSession(
@@ -229,22 +275,38 @@ class WebRtcCallEngine(private val context: Context) {
             override fun onTrack(transceiver: RtpTransceiver?) {
                 if (sessionSeq.get() != token) return
                 val track = transceiver?.receiver?.track()
-                if (track is VideoTrack) {
-                    remoteVideoTrack = track
-                    track.setEnabled(true)
-                    remoteSink?.let { track.addSink(it) }
-                    _hasRemoteVideo.value = true
+                when (track) {
+                    is VideoTrack -> {
+                        remoteVideoTrack = track
+                        track.setEnabled(true)
+                        remoteSink?.let { track.addSink(it) }
+                        _hasRemoteVideo.value = true
+                    }
+                    is AudioTrack -> {
+                        remoteAudioTrack = track
+                        track.setEnabled(true)
+                        try { track.setVolume(1.5) } catch (_: Exception) {}
+                        try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
+                    }
                 }
             }
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
                 if (sessionSeq.get() != token) return
                 val track = receiver?.track()
-                if (track is VideoTrack) {
-                    remoteVideoTrack = track
-                    track.setEnabled(true)
-                    remoteSink?.let { track.addSink(it) }
-                    _hasRemoteVideo.value = true
+                when (track) {
+                    is VideoTrack -> {
+                        remoteVideoTrack = track
+                        track.setEnabled(true)
+                        remoteSink?.let { track.addSink(it) }
+                        _hasRemoteVideo.value = true
+                    }
+                    is AudioTrack -> {
+                        remoteAudioTrack = track
+                        track.setEnabled(true)
+                        try { track.setVolume(1.5) } catch (_: Exception) {}
+                        try { audioDeviceModule?.setSpeakerMute(false) } catch (_: Exception) {}
+                    }
                 }
             }
 
@@ -252,18 +314,28 @@ class WebRtcCallEngine(private val context: Context) {
                 if (sessionSeq.get() != token || newState == null) return
                 _connectionState.value = newState
                 if (newState == PeerConnection.PeerConnectionState.CONNECTED) {
+                    try {
+                        audioDeviceModule?.setSpeakerMute(false)
+                        remoteAudioTrack?.setEnabled(true)
+                        remoteAudioTrack?.setVolume(1.5)
+                    } catch (_: Exception) {}
                     startStatsPolling(token)
                 }
             }
         }) ?: throw IllegalStateException("Unable to initialize WebRTC PeerConnection")
 
         peerConnection = pc
+        try {
+            audioDeviceModule?.setSpeakerMute(false)
+            audioDeviceModule?.setMicrophoneMute(false)
+        } catch (_: Exception) {}
 
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", noiseSuppression.toString()))
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", noiseSuppression.toString()))
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", noiseSuppression.toString()))
+            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
         }
         val aSource = factory!!.createAudioSource(audioConstraints)
         audioSource = aSource
@@ -637,6 +709,7 @@ class WebRtcCallEngine(private val context: Context) {
 
     fun setAudioMuted(muted: Boolean) {
         localAudioTrack?.setEnabled(!muted)
+        try { audioDeviceModule?.setMicrophoneMute(muted) } catch (_: Exception) {}
     }
 
     fun setVideoEnabled(enabled: Boolean) {
@@ -739,6 +812,7 @@ class WebRtcCallEngine(private val context: Context) {
         try { localSink?.let { cameraVideoTrack?.removeSink(it) } } catch (_: Exception) {}
         try { remoteSink?.let { remoteVideoTrack?.removeSink(it) } } catch (_: Exception) {}
         remoteVideoTrack = null
+        remoteAudioTrack = null
 
         // Step 1: Close & dispose DataChannel + PeerConnection FIRST so native senders release track refs
         try { dataChannel?.close() } catch (_: Exception) {}
@@ -784,6 +858,8 @@ class WebRtcCallEngine(private val context: Context) {
         releaseSession()
         try { factory?.dispose() } catch (_: Exception) {}
         factory = null
+        try { audioDeviceModule?.release() } catch (_: Exception) {}
+        audioDeviceModule = null
         try { eglBase.release() } catch (_: Exception) {}
     }
 

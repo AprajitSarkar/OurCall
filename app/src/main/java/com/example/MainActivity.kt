@@ -251,6 +251,7 @@ private fun OurCallRoot(
     val activeCall by viewModel.activeCall.collectAsStateWithLifecycle()
     val activeCallRecovery by viewModel.activeCallRecovery.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val peerVersionPrompt by viewModel.peerNewerVersionPrompt.collectAsStateWithLifecycle()
     val inviteState by viewModel.inviteUiState.collectAsStateWithLifecycle()
 
     // Navigate automatically to RoomLobbyScreen when creating or joining a Room
@@ -589,11 +590,21 @@ private fun OurCallRoot(
                         },
                         onTypingChanged = { typing -> viewModel.sendTypingStatus(peerId, typing) },
                         onSendText = { text -> viewModel.sendChatText(peerId, text) },
-                        onSendMedia = { file, type, mime, caption, viewOnce, duration ->
-                            viewModel.sendChatMedia(peerId, file, type, mime, caption, viewOnce, duration)
+                        onSendMedia = { file, type, mime, caption, viewOnce, duration, viewOnceTimer ->
+                            viewModel.sendChatMedia(
+                                peerDeviceId = peerId,
+                                file = file,
+                                messageType = type,
+                                mimeType = mime,
+                                caption = caption,
+                                isViewOnce = viewOnce,
+                                durationSeconds = duration,
+                                viewOnceDurationSeconds = viewOnceTimer
+                            )
                         },
                         onCancelTransfer = viewModel::cancelMediaTransfer,
                         onConsumeViewOnce = viewModel::consumeViewOnce,
+                        onConsumeOneClickFile = viewModel::consumeOneClickFile,
                         onDeleteMessages = viewModel::deleteChatMessages,
                         onOpenThemeSettings = { navController.navigate(ROUTE_SETTINGS) },
                         onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
@@ -707,6 +718,9 @@ private fun OurCallRoot(
                 onCancelInCallTransfer = viewModel.callCoordinator::cancelInCallTransfer,
                 onDismissInCallPopup = viewModel.callCoordinator::dismissInCallPopup,
                 onSaveInCallPopup = { viewModel.callCoordinator.saveInCallPopupToGallery() },
+                onOpenOneClickInCallPopupFile = {
+                    viewModel.callCoordinator.openAndExpireInCallOneClickFile(context)
+                },
                 onMinimize = {
                     isCallInDynamicIsland = true
                     isIslandExpandedControls = false
@@ -779,6 +793,38 @@ private fun OurCallRoot(
                     onSkipVersion = viewModel::skipAvailableUpdate
                 )
             }
+        }
+
+        // Peer-detected Newer Version Prompt (when another peer runs a newer OurCall release)
+        val peerNotice = peerVersionPrompt
+        if (peerNotice != null && !isInPipMode && profile != null) {
+            AlertDialog(
+                onDismissRequest = viewModel::dismissPeerVersionPrompt,
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                title = { Text("Newer Version Available") },
+                text = {
+                    Text(
+                        "@${peerNotice.peerUsername} has the latest version of OurCall (v${peerNotice.peerVersion}). You are currently on v${BuildConfig.VERSION_NAME}. Do you want to update now?",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.acceptPeerVersionUpdate(context) },
+                        modifier = Modifier.testTag("accept_peer_update_button")
+                    ) {
+                        Text("Update")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = viewModel::dismissPeerVersionPrompt,
+                        modifier = Modifier.testTag("dismiss_peer_update_button")
+                    ) {
+                        Text("Not Now")
+                    }
+                }
+            )
         }
     }
 }

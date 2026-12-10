@@ -104,6 +104,26 @@ interface PulseCallDao {
     @Query("SELECT * FROM chat_messages WHERE messageId = :messageId LIMIT 1")
     suspend fun getChatMessageById(messageId: String): ChatMessageEntity?
 
+    @Query(
+        """
+        SELECT * FROM chat_messages
+        WHERE peerDeviceId = :peerDeviceId
+          AND isOutgoing = 1
+          AND deliveryStatus IN ('WAITING_FOR_ONLINE', 'FAILED', 'SENDING')
+        ORDER BY createdAt ASC
+        """
+    )
+    suspend fun getPendingOutgoingMessagesForPeer(peerDeviceId: String): List<ChatMessageEntity>
+
+    @Query(
+        """
+        SELECT DISTINCT peerDeviceId FROM chat_messages
+        WHERE isOutgoing = 1
+          AND deliveryStatus IN ('WAITING_FOR_ONLINE', 'FAILED')
+        """
+    )
+    suspend fun getPeersWithPendingOutgoingMessages(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertChatMessage(message: ChatMessageEntity)
 

@@ -8,6 +8,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.BatteryManager
 import android.util.Base64
+import com.example.BuildConfig
 import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
 import com.example.data.PulseCallRepository
@@ -74,7 +75,10 @@ data class PeerTelemetry(
     val isCharging: Boolean = false,
     val isInPipMode: Boolean = false,
     val isCameraEnabled: Boolean = true,
-    val isScreenSharing: Boolean = false
+    val isScreenSharing: Boolean = false,
+    val appVersion: String = "",
+    val appVersionCode: Int = 0,
+    val githubRepoSlug: String = ""
 )
 
 data class InCallPopupMedia(
@@ -84,6 +88,7 @@ data class InCallPopupMedia(
     val fileName: String,
     val mimeType: String,
     val isViewOnce: Boolean,
+    val viewOnceDurationSeconds: Long = 0L,
     val senderUsername: String
 )
 
@@ -92,6 +97,8 @@ data class PendingFileOffer(
     val fileName: String,
     val mimeType: String,
     val totalBytes: Long,
+    val isViewOnce: Boolean = false,
+    val viewOnceDurationSeconds: Long = 0L,
     val senderUsername: String
 )
 
@@ -149,6 +156,7 @@ private data class IncomingInCallBuffer(
     val mimeType: String,
     val totalBytes: Long,
     val isViewOnce: Boolean,
+    val viewOnceDurationSeconds: Long = 0L,
     val startedAt: Long,
     val output: ByteArrayOutputStream = ByteArrayOutputStream()
 )
@@ -157,7 +165,9 @@ private data class OutgoingPendingFile(
     val transferId: String,
     val file: File,
     val fileName: String,
-    val mimeType: String
+    val mimeType: String,
+    val isViewOnce: Boolean = false,
+    val viewOnceDurationSeconds: Long = 0L
 )
 
 /**
@@ -192,6 +202,8 @@ class CallSessionCoordinator(
     private var outgoingTransferJob: Job? = null
     private var hasSyncedRecoveryOverDc = false
     private var localInPipMode = false
+    @Volatile
+    private var cachedGithubRepoSlug: String = BuildConfig.GITHUB_REPO
 
     private val incomingInCallBuffers = ConcurrentHashMap<String, IncomingInCallBuffer>()
     private val outgoingPendingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
@@ -200,6 +212,11 @@ class CallSessionCoordinator(
         get() = webRtcEngine.eglBase
 
     init {
+        scope.launch(Dispatchers.IO) {
+            repository.settingsFlow.collect { settings ->
+                cachedGithubRepoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            }
+        }
         observeSignalingAndEngine()
     }
 
@@ -390,6 +407,7 @@ class CallSessionCoordinator(
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         reconnectJob?.cancel()
                         reconnectJob = null
+                        audioRouteManager.ensureActiveRoute()
                         val wasReconnecting = cur.phase == CallPhase.RECONNECTING
                         if (cur.phase != CallPhase.CONNECTED) {
                             val now = cur.connectedAtMillis ?: System.currentTimeMillis()
@@ -490,7 +508,19 @@ class CallSessionCoordinator(
             val targetHost = discovered?.hostAddress ?: friend.lastHostAddress
             val targetPort = discovered?.port ?: friend.lastPort
             if (targetHost.isNullOrBlank() || targetPort <= 0) {
-                _events.tryEmit("${friend.username} isn't on local Wi-Fi. Pair or share an Invite Code!")
+                val offlineCallId = UUID.randomUUID().toString()
+                repository.recordCall(
+                    callId = offlineCallId,
+                    friendDeviceId = friend.friendDeviceId,
+                    friendUsername = friend.username,
+                    callType = callType,
+                    direction = CallDirection.OUTGOING,
+                    status = CallStatus.MISSED,
+                    startedAt = System.currentTimeMillis(),
+                    durationSeconds = 0L,
+                    pendingPeerSync = true
+                )
+                _events.tryEmit("${friend.username} is offline — missed call queued to sync when online")
                 return@launch
             }
 
@@ -903,7 +933,19 @@ class CallSessionCoordinator(
     }
 
     fun togglePrivacyShield() {
-        _callState.update { it.copy(isPrivacyShieldActive = !it.isPrivacyShieldActive) }
+        val nextEnabled = !_callState.value.isPrivacyShieldActive
+        _callState.update { it.copy(isPrivacyShieldActive = nextEnabled) }
+        if (webRtcEngine.isDataChannelOpen.value) {
+            sendEncryptedJson(JSONObject().apply {
+                put("kind", "CONTROL_COMMAND")
+                put("cmd", "SET_PRIVACY_SHIELD")
+                put("enabled", nextEnabled)
+            })
+        }
+        _events.tryEmit(
+            if (nextEnabled) "Privacy Shield enabled for this call"
+            else "Privacy Shield turned off"
+        )
     }
 
     fun setLocalPipMode(inPip: Boolean) {
@@ -995,7 +1037,17 @@ class CallSessionCoordinator(
     // IN-CALL 4-OPTION SHARE (IMAGE, VIDEO, AUDIO, FILE) + LIVE PROGRESS BAR
     // =========================================================================
 
-    fun shareInCallMedia(uri: Uri, kind: InCallMediaKind, isViewOnce: Boolean) {
+    fun shareInCallMedia(
+        uri: Uri,
+        kind: InCallMediaKind,
+        isViewOnce: Boolean,
+        viewOnceDurationSeconds: Long = 0L
+    ) {
+        val sanitizedTimer = if (isViewOnce && viewOnceDurationSeconds > 0L) {
+            viewOnceDurationSeconds.coerceAtLeast(2L)
+        } else {
+            0L
+        }
         outgoingTransferJob?.cancel()
         outgoingTransferJob = scope.launch(Dispatchers.IO) {
             val fallbackExt = when (kind) {
@@ -1022,7 +1074,9 @@ class CallSessionCoordinator(
                     transferId = transferId,
                     file = file,
                     fileName = displayName,
-                    mimeType = mimeType
+                    mimeType = mimeType,
+                    isViewOnce = isViewOnce,
+                    viewOnceDurationSeconds = sanitizedTimer
                 )
                 sendEncryptedJson(JSONObject().apply {
                     put("kind", "INCALL_FILE_OFFER")
@@ -1030,6 +1084,8 @@ class CallSessionCoordinator(
                     put("fileName", displayName)
                     put("mimeType", mimeType)
                     put("totalBytes", sizeBytes)
+                    put("viewOnce", isViewOnce)
+                    put("viewOnceDurationSeconds", sanitizedTimer)
                 })
                 _events.tryEmit("Sent file offer ($displayName) — waiting for ${_callState.value.peerUsername}")
             } else {
@@ -1039,7 +1095,8 @@ class CallSessionCoordinator(
                     fileName = displayName,
                     mimeType = mimeType,
                     kind = kind,
-                    isViewOnce = isViewOnce
+                    isViewOnce = isViewOnce,
+                    viewOnceDurationSeconds = sanitizedTimer
                 )
             }
         }
@@ -1051,7 +1108,8 @@ class CallSessionCoordinator(
         fileName: String,
         mimeType: String,
         kind: InCallMediaKind,
-        isViewOnce: Boolean
+        isViewOnce: Boolean,
+        viewOnceDurationSeconds: Long = 0L
     ) {
         val bytes = try { file.readBytes() } catch (_: Exception) { return }
         val total = bytes.size.toLong().coerceAtLeast(1L)
@@ -1065,6 +1123,7 @@ class CallSessionCoordinator(
             put("mimeType", mimeType)
             put("totalBytes", total)
             put("viewOnce", isViewOnce)
+            put("viewOnceDurationSeconds", viewOnceDurationSeconds)
         })
 
         val chunkSize = 10 * 1024
@@ -1150,6 +1209,29 @@ class CallSessionCoordinator(
             ChatMediaStorage.secureDelete(popup.filePath)
         }
         _callState.update { it.copy(inCallPopupMedia = null) }
+    }
+
+    /**
+     * Opens a received One-Click View-Once file via FileProvider, immediately expires the popup
+     * so it cannot be reopened, and wipes the underlying private file after handing it off.
+     */
+    fun openAndExpireInCallOneClickFile(activityContext: Context) {
+        val popup = _callState.value.inCallPopupMedia ?: return
+        val filePath = popup.filePath
+        val fileName = popup.fileName
+        val mimeType = popup.mimeType
+        val wipeDelayMs = popup.viewOnceDurationSeconds.coerceAtLeast(10L).coerceAtMost(300L) * 1000L
+
+        val opened = ChatMediaStorage.openWithSupportedApp(activityContext, filePath, mimeType)
+        _callState.update { it.copy(inCallPopupMedia = null) }
+        _events.tryEmit(
+            if (opened) "$fileName opened — This file is expired and will auto-delete"
+            else "No app found to open $fileName — This file is expired"
+        )
+        scope.launch(Dispatchers.IO) {
+            delay(if (opened) wipeDelayMs else 500L)
+            ChatMediaStorage.secureDelete(filePath)
+        }
     }
 
     fun saveInCallPopupToGallery(): Boolean {
@@ -1320,6 +1402,9 @@ class CallSessionCoordinator(
         if (cur.callId.isNotBlank() && cur.peerDeviceId.isNotBlank() && cur.peerUsername.isNotBlank()) {
             val duration = cur.elapsedSeconds
             val started = if (callStartedAtMillis > 0L) callStartedAtMillis else System.currentTimeMillis()
+            val shouldQueueMissedSync = status == CallStatus.MISSED &&
+                cur.direction == CallDirection.OUTGOING &&
+                !cur.isServerlessQrSession
             scope.launch(Dispatchers.IO) {
                 repository.recordCall(
                     callId = cur.callId,
@@ -1329,8 +1414,12 @@ class CallSessionCoordinator(
                     direction = cur.direction,
                     status = status,
                     startedAt = started,
-                    durationSeconds = duration
+                    durationSeconds = duration,
+                    pendingPeerSync = shouldQueueMissedSync
                 )
+                if (shouldQueueMissedSync) {
+                    localSignaling.flushPendingForPeer(cur.peerDeviceId)
+                }
             }
         }
 
@@ -1399,6 +1488,9 @@ class CallSessionCoordinator(
             put("pip", localInPipMode)
             put("cam", cur.isVideoEnabled)
             put("screen", cur.isLocalScreenSharing)
+            put("appVersion", BuildConfig.VERSION_NAME)
+            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+            put("githubRepo", cachedGithubRepoSlug)
         })
     }
 
@@ -1541,6 +1633,16 @@ class CallSessionCoordinator(
                                 _events.tryEmit("${_callState.value.peerUsername} toggled your camera")
                             }
                         }
+                        "SET_PRIVACY_SHIELD" -> {
+                            val enabled = obj.optBoolean("enabled", false)
+                            scope.launch(Dispatchers.Main.immediate) {
+                                _callState.update { it.copy(isPrivacyShieldActive = enabled) }
+                                _events.tryEmit(
+                                    if (enabled) "${_callState.value.peerUsername} enabled Privacy Shield"
+                                    else "${_callState.value.peerUsername} turned off Privacy Shield"
+                                )
+                            }
+                        }
                     }
                 }
                 "TELEMETRY_SYNC" -> {
@@ -1550,7 +1652,10 @@ class CallSessionCoordinator(
                         isCharging = obj.optBoolean("charging", false),
                         isInPipMode = obj.optBoolean("pip", false),
                         isCameraEnabled = obj.optBoolean("cam", true),
-                        isScreenSharing = obj.optBoolean("screen", false)
+                        isScreenSharing = obj.optBoolean("screen", false),
+                        appVersion = obj.optString("appVersion", ""),
+                        appVersionCode = obj.optInt("appVersionCode", 0),
+                        githubRepoSlug = obj.optString("githubRepo", "")
                     )
                     _callState.update { it.copy(peerTelemetry = pt) }
                 }
@@ -1560,6 +1665,8 @@ class CallSessionCoordinator(
                         fileName = obj.optString("fileName", "shared_file"),
                         mimeType = obj.optString("mimeType", "application/octet-stream"),
                         totalBytes = obj.optLong("totalBytes", 0L),
+                        isViewOnce = obj.optBoolean("viewOnce", false),
+                        viewOnceDurationSeconds = obj.optLong("viewOnceDurationSeconds", 0L),
                         senderUsername = _callState.value.peerUsername
                     )
                     _callState.update { it.copy(pendingFileOffer = offer) }
@@ -1575,7 +1682,8 @@ class CallSessionCoordinator(
                             fileName = pending.fileName,
                             mimeType = pending.mimeType,
                             kind = InCallMediaKind.FILE,
-                            isViewOnce = false
+                            isViewOnce = pending.isViewOnce,
+                            viewOnceDurationSeconds = pending.viewOnceDurationSeconds
                         )
                     }
                 }
@@ -1595,6 +1703,7 @@ class CallSessionCoordinator(
                         mimeType = obj.optString("mimeType", "application/octet-stream"),
                         totalBytes = obj.optLong("totalBytes", 1L).coerceAtLeast(1L),
                         isViewOnce = obj.optBoolean("viewOnce", false),
+                        viewOnceDurationSeconds = obj.optLong("viewOnceDurationSeconds", 0L),
                         startedAt = System.currentTimeMillis()
                     )
                     incomingInCallBuffers[tid] = buf
@@ -1649,7 +1758,7 @@ class CallSessionCoordinator(
                         fallbackExt = fallbackExt
                     )
                     _callState.update { it.copy(activeInCallTransfer = null) }
-                    if (buf.kind == InCallMediaKind.FILE) {
+                    if (buf.kind == InCallMediaKind.FILE && !buf.isViewOnce) {
                         ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buf.mimeType)
                         _events.tryEmit("Received ${buf.fileName}")
                     } else {
@@ -1662,6 +1771,7 @@ class CallSessionCoordinator(
                                     fileName = buf.fileName,
                                     mimeType = buf.mimeType,
                                     isViewOnce = buf.isViewOnce,
+                                    viewOnceDurationSeconds = buf.viewOnceDurationSeconds,
                                     senderUsername = it.peerUsername
                                 )
                             )

@@ -7,10 +7,13 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Base64
 import android.util.Log
+import com.example.BuildConfig
 import com.example.call.CallNotificationManager
 import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
 import com.example.data.PulseCallRepository
+import com.example.data.local.CallDirection
+import com.example.data.local.CallStatus
 import com.example.data.local.CallType
 import com.example.data.local.ChatDeliveryStatus
 import com.example.data.local.ChatMessageEntity
@@ -82,7 +85,8 @@ class LocalNetworkSignaling(
             SignalType.CHAT_MEDIA_START,
             SignalType.CHAT_MEDIA_CHUNK,
             SignalType.CHAT_MEDIA_END,
-            SignalType.CHAT_MEDIA_CANCEL
+            SignalType.CHAT_MEDIA_CANCEL,
+            SignalType.MISSED_CALL_SYNC
         )
     }
 
@@ -147,6 +151,7 @@ class LocalNetworkSignaling(
     val transferProgress: StateFlow<Map<String, Float>> = _transferProgress.asStateFlow()
 
     private val cancelledTransfers = ConcurrentHashMap.newKeySet<String>()
+    private val activeSyncPeers = ConcurrentHashMap.newKeySet<String>()
 
     private data class IncomingMediaBuffer(
         val messageId: String,
@@ -159,6 +164,7 @@ class LocalNetworkSignaling(
         val totalChunks: Int,
         val durationSeconds: Long,
         val isViewOnce: Boolean,
+        val viewOnceDurationSeconds: Long = 0L,
         val isVoiceNote: Boolean,
         val chunks: MutableMap<Int, ByteArray> = mutableMapOf()
     )
@@ -315,6 +321,17 @@ class LocalNetworkSignaling(
                     _discoveredPeers.update { current ->
                         current.filterValues { now - it.lastSeenAt <= PEER_STALE_TIMEOUT_MS }
                     }
+
+                    // Auto-sync any pending offline messages/media/missed-calls to peers currently online
+                    val onlinePeers = _discoveredPeers.value
+                    if (onlinePeers.isNotEmpty()) {
+                        val pendingPeerIds = repository.getPeersWithPendingOutgoingMessages()
+                        pendingPeerIds.forEach { peerId ->
+                            if (onlinePeers.containsKey(peerId)) {
+                                flushPendingForPeer(peerId)
+                            }
+                        }
+                    }
                 } catch (_: Exception) {
                 }
                 delay(2500L)
@@ -322,10 +339,11 @@ class LocalNetworkSignaling(
         }
     }
 
-    private fun sendSingleUdpBeacon(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
+    private suspend fun sendSingleUdpBeacon(profile: LocalProfileEntity, publicDiscoverable: Boolean) {
         if (localPort <= 0) return
         try {
             val pairCode = _myPairCode.value
+            val repoSlug = repository.settingsFlow.first().githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
             val canonical = "OURCALL_BEACON|${profile.deviceId}|${profile.username}|$localPort|$publicDiscoverable|$pairCode"
             val sig = CryptoManager.signPayload(profile.privateKeyBase64, canonical)
             val json = JSONObject().apply {
@@ -336,6 +354,9 @@ class LocalNetworkSignaling(
                 put("tcpPort", localPort)
                 put("publicDiscoverable", publicDiscoverable)
                 put("pairCode", pairCode)
+                put("appVersion", BuildConfig.VERSION_NAME)
+                put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                put("githubRepo", repoSlug)
                 put("sig", sig)
             }.toString()
             val bytes = json.toByteArray(Charsets.UTF_8)
@@ -365,6 +386,9 @@ class LocalNetworkSignaling(
             val senderTcpPort = obj.getInt("tcpPort")
             val peerPublic = obj.optBoolean("publicDiscoverable", true)
             val peerCode = obj.optString("pairCode", "")
+            val peerAppVersion = obj.optString("appVersion", "")
+            val peerAppVersionCode = obj.optInt("appVersionCode", 0)
+            val peerGithubRepo = obj.optString("githubRepo", "")
             val sig = obj.getString("sig")
 
             val canonical = "OURCALL_BEACON|$senderDeviceId|$senderUsername|$senderTcpPort|$peerPublic|$peerCode"
@@ -382,7 +406,10 @@ class LocalNetworkSignaling(
                     host = remoteIp,
                     port = senderTcpPort,
                     publicDiscoverable = peerPublic,
-                    pairCode = peerCode
+                    pairCode = peerCode,
+                    appVersion = peerAppVersion,
+                    appVersionCode = peerAppVersionCode,
+                    githubRepoSlug = peerGithubRepo
                 )
             }
         } catch (_: Exception) {
@@ -513,6 +540,7 @@ class LocalNetworkSignaling(
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
             sendSignedEnvelope(
                 host = host,
                 port = port,
@@ -522,6 +550,9 @@ class LocalNetworkSignaling(
                     put("listenPort", localPort)
                     put("publicDiscoverable", settings.publicDiscoverable)
                     put("pairCode", _myPairCode.value)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                    put("githubRepo", repoSlug)
                 }
             )
             sendSignedEnvelope(
@@ -538,6 +569,7 @@ class LocalNetworkSignaling(
         scope.launch {
             val friends = repository.getFriendsOnce()
             val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
             friends.forEach { friend ->
                 val host = friend.lastHostAddress
                 if (!host.isNullOrBlank() && friend.lastPort > 0) {
@@ -550,6 +582,9 @@ class LocalNetworkSignaling(
                             put("listenPort", localPort)
                             put("publicDiscoverable", settings.publicDiscoverable)
                             put("pairCode", _myPairCode.value)
+                            put("appVersion", BuildConfig.VERSION_NAME)
+                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                            put("githubRepo", repoSlug)
                         }
                     )
                 }
@@ -843,6 +878,8 @@ class LocalNetworkSignaling(
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val msgId = UUID.randomUUID().toString()
+            val isOnline = _discoveredPeers.value.containsKey(peerDeviceId)
+            val createdAt = System.currentTimeMillis()
             val entity = ChatMessageEntity(
                 messageId = msgId,
                 peerDeviceId = peerDeviceId,
@@ -850,15 +887,15 @@ class LocalNetworkSignaling(
                 isOutgoing = true,
                 messageType = ChatMessageType.TEXT.name,
                 textContent = trimmed,
-                deliveryStatus = ChatDeliveryStatus.SENDING.name,
+                deliveryStatus = if (isOnline) ChatDeliveryStatus.SENDING.name else ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
                 isUnread = false,
-                createdAt = System.currentTimeMillis()
+                createdAt = createdAt
             )
             repository.saveChatMessage(entity)
 
             val target = resolvePeerTarget(peerDeviceId)
             if (target == null) {
-                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENT)
+                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
                 return@launch
             }
 
@@ -872,12 +909,13 @@ class LocalNetworkSignaling(
                 extra = JSONObject().apply {
                     put("messageId", msgId)
                     put("text", trimmed)
+                    put("createdAt", createdAt)
                     put("listenPort", localPort)
                 }
             )
             repository.updateChatDeliveryStatus(
                 msgId,
-                if (sent) ChatDeliveryStatus.SENT else ChatDeliveryStatus.FAILED
+                if (sent) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
             )
         }
     }
@@ -890,12 +928,19 @@ class LocalNetworkSignaling(
         caption: String = "",
         isViewOnce: Boolean = false,
         durationSeconds: Long = 0L,
+        viewOnceDurationSeconds: Long = 0L,
         isVoiceNote: Boolean = (messageType == ChatMessageType.VOICE_NOTE)
     ) {
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
             val msgId = UUID.randomUUID().toString()
             val totalBytes = file.length().coerceAtLeast(1L)
+            val sanitizedTimer = if (isViewOnce && viewOnceDurationSeconds > 0L) {
+                viewOnceDurationSeconds.coerceAtLeast(2L)
+            } else {
+                0L
+            }
+            val isOnline = _discoveredPeers.value.containsKey(peerDeviceId)
             val entity = ChatMessageEntity(
                 messageId = msgId,
                 peerDeviceId = peerDeviceId,
@@ -909,118 +954,224 @@ class LocalNetworkSignaling(
                 fileSizeBytes = totalBytes,
                 durationSeconds = durationSeconds,
                 isViewOnce = isViewOnce,
-                deliveryStatus = ChatDeliveryStatus.SENDING.name,
+                deliveryStatus = if (isOnline) ChatDeliveryStatus.SENDING.name else ChatDeliveryStatus.WAITING_FOR_ONLINE.name,
                 isUnread = false,
                 createdAt = System.currentTimeMillis(),
-                isVoiceNote = isVoiceNote
+                isVoiceNote = isVoiceNote,
+                viewOnceDurationSeconds = sanitizedTimer
             )
             repository.saveChatMessage(entity)
 
             val target = resolvePeerTarget(peerDeviceId)
-            if (target == null) {
-                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENT)
+            if (!isOnline || target == null) {
+                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
                 return@launch
             }
 
-            cancelledTransfers.remove(msgId)
-            val totalChunks = ((totalBytes + MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES).toInt().coerceAtLeast(1)
-            _transferProgress.update { it + (msgId to 0.02f) }
+            transmitQueuedMediaMessage(entity, profile, target)
+        }
+    }
 
-            val startOk = sendPrivateOrSigned(
-                host = target.first,
-                port = target.second,
-                targetDeviceId = peerDeviceId,
-                targetPublicKey = target.third,
-                type = SignalType.CHAT_MEDIA_START,
-                profile = profile,
-                extra = JSONObject().apply {
-                    put("messageId", msgId)
-                    put("messageType", messageType.name)
-                    put("caption", caption)
-                    put("fileName", file.name)
-                    put("mime", mimeType)
-                    put("totalChunks", totalChunks)
-                    put("fileSize", totalBytes)
-                    put("durationSeconds", durationSeconds)
-                    put("isViewOnce", isViewOnce)
-                    put("isVoiceNote", isVoiceNote)
-                    put("listenPort", localPort)
-                }
-            )
-            if (!startOk) {
-                _transferProgress.update { it - msgId }
-                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.FAILED)
-                return@launch
+    private suspend fun transmitQueuedMediaMessage(
+        entity: ChatMessageEntity,
+        profile: LocalProfileEntity,
+        target: Triple<String, Int, String>
+    ): Boolean {
+        val msgId = entity.messageId
+        val path = entity.mediaPath
+        val file = if (!path.isNullOrBlank()) File(path) else null
+        if (file == null || !file.exists()) {
+            repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.FAILED)
+            return false
+        }
+
+        val totalBytes = file.length().coerceAtLeast(1L)
+        cancelledTransfers.remove(msgId)
+        repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENDING)
+        val totalChunks = ((totalBytes + MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES).toInt().coerceAtLeast(1)
+        _transferProgress.update { it + (msgId to 0.02f) }
+
+        val startOk = sendPrivateOrSigned(
+            host = target.first,
+            port = target.second,
+            targetDeviceId = entity.peerDeviceId,
+            targetPublicKey = target.third,
+            type = SignalType.CHAT_MEDIA_START,
+            profile = profile,
+            extra = JSONObject().apply {
+                put("messageId", msgId)
+                put("messageType", entity.messageType)
+                put("caption", entity.textContent)
+                put("fileName", entity.fileName ?: file.name)
+                put("mime", entity.mediaMime ?: "application/octet-stream")
+                put("totalChunks", totalChunks)
+                put("fileSize", totalBytes)
+                put("durationSeconds", entity.durationSeconds)
+                put("isViewOnce", entity.isViewOnce)
+                put("viewOnceDurationSeconds", entity.viewOnceDurationSeconds)
+                put("isVoiceNote", entity.isVoiceNote)
+                put("createdAt", entity.createdAt)
+                put("listenPort", localPort)
             }
+        )
+        if (!startOk) {
+            _transferProgress.update { it - msgId }
+            repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+            return false
+        }
 
-            var aborted = false
-            FileInputStream(file).use { input ->
-                val buf = ByteArray(MEDIA_CHUNK_BYTES)
-                var chunkIndex = 0
-                while (true) {
-                    if (cancelledTransfers.contains(msgId)) {
-                        aborted = true
-                        sendPrivateOrSigned(
-                            host = target.first,
-                            port = target.second,
-                            targetDeviceId = peerDeviceId,
-                            targetPublicKey = target.third,
-                            type = SignalType.CHAT_MEDIA_CANCEL,
-                            profile = profile,
-                            extra = JSONObject().apply { put("messageId", msgId) }
-                        )
-                        break
-                    }
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    val slice = if (read == buf.size) buf else buf.copyOf(read)
-                    val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
-                    val chunkOk = sendPrivateOrSigned(
+        var aborted = false
+        var userCancelled = false
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(MEDIA_CHUNK_BYTES)
+            var chunkIndex = 0
+            while (true) {
+                if (cancelledTransfers.contains(msgId)) {
+                    aborted = true
+                    userCancelled = true
+                    sendPrivateOrSigned(
                         host = target.first,
                         port = target.second,
-                        targetDeviceId = peerDeviceId,
+                        targetDeviceId = entity.peerDeviceId,
                         targetPublicKey = target.third,
-                        type = SignalType.CHAT_MEDIA_CHUNK,
+                        type = SignalType.CHAT_MEDIA_CANCEL,
                         profile = profile,
-                        extra = JSONObject().apply {
-                            put("messageId", msgId)
-                            put("index", chunkIndex)
-                            put("data", encoded)
-                        }
+                        extra = JSONObject().apply { put("messageId", msgId) }
                     )
-                    if (!chunkOk) {
-                        aborted = true
-                        break
+                    break
+                }
+                val read = input.read(buf)
+                if (read <= 0) break
+                val slice = if (read == buf.size) buf else buf.copyOf(read)
+                val encoded = Base64.encodeToString(slice, Base64.NO_WRAP)
+                val chunkOk = sendPrivateOrSigned(
+                    host = target.first,
+                    port = target.second,
+                    targetDeviceId = entity.peerDeviceId,
+                    targetPublicKey = target.third,
+                    type = SignalType.CHAT_MEDIA_CHUNK,
+                    profile = profile,
+                    extra = JSONObject().apply {
+                        put("messageId", msgId)
+                        put("index", chunkIndex)
+                        put("data", encoded)
                     }
-                    chunkIndex++
-                    val progress = (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
-                    _transferProgress.update { it + (msgId to progress) }
+                )
+                if (!chunkOk) {
+                    aborted = true
+                    break
                 }
+                chunkIndex++
+                val progress = (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0.05f, 0.98f)
+                _transferProgress.update { it + (msgId to progress) }
             }
+        }
 
-            if (aborted) {
-                _transferProgress.update { it - msgId }
-                repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.FAILED)
-                return@launch
-            }
-
-            val endOk = sendPrivateOrSigned(
-                host = target.first,
-                port = target.second,
-                targetDeviceId = peerDeviceId,
-                targetPublicKey = target.third,
-                type = SignalType.CHAT_MEDIA_END,
-                profile = profile,
-                extra = JSONObject().apply {
-                    put("messageId", msgId)
-                    put("listenPort", localPort)
-                }
-            )
+        if (aborted) {
             _transferProgress.update { it - msgId }
             repository.updateChatDeliveryStatus(
                 msgId,
-                if (endOk) ChatDeliveryStatus.SENT else ChatDeliveryStatus.FAILED
+                if (userCancelled) ChatDeliveryStatus.FAILED else ChatDeliveryStatus.WAITING_FOR_ONLINE
             )
+            return false
+        }
+
+        val endOk = sendPrivateOrSigned(
+            host = target.first,
+            port = target.second,
+            targetDeviceId = entity.peerDeviceId,
+            targetPublicKey = target.third,
+            type = SignalType.CHAT_MEDIA_END,
+            profile = profile,
+            extra = JSONObject().apply {
+                put("messageId", msgId)
+                put("listenPort", localPort)
+            }
+        )
+        _transferProgress.update { it - msgId }
+        repository.updateChatDeliveryStatus(
+            msgId,
+            if (endOk) ChatDeliveryStatus.SENT else ChatDeliveryStatus.WAITING_FOR_ONLINE
+        )
+        return endOk
+    }
+
+    /**
+     * Immediately flushes all queued offline messages, media/files (with live upload progress),
+     * and missed call logs to [peerDeviceId] the instant they come online.
+     */
+    fun flushPendingForPeer(peerDeviceId: String) {
+        if (!activeSyncPeers.add(peerDeviceId)) return
+        scope.launch {
+            try {
+                val pending = repository.getPendingOutgoingMessagesForPeer(peerDeviceId)
+                if (pending.isEmpty()) return@launch
+                val target = resolvePeerTarget(peerDeviceId) ?: return@launch
+                val profile = repository.getProfileOnce() ?: return@launch
+
+                for (msg in pending) {
+                    if (cancelledTransfers.contains(msg.messageId)) continue
+                    when (msg.messageType) {
+                        ChatMessageType.TEXT.name -> {
+                            repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.SENDING)
+                            val ok = sendPrivateOrSigned(
+                                host = target.first,
+                                port = target.second,
+                                targetDeviceId = peerDeviceId,
+                                targetPublicKey = target.third,
+                                type = SignalType.CHAT_TEXT,
+                                profile = profile,
+                                extra = JSONObject().apply {
+                                    put("messageId", msg.messageId)
+                                    put("text", msg.textContent)
+                                    put("createdAt", msg.createdAt)
+                                    put("listenPort", localPort)
+                                }
+                            )
+                            if (ok) {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.SENT)
+                            } else {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                                break
+                            }
+                        }
+                        ChatMessageType.CALL_LOG.name -> {
+                            val callId = msg.messageId.removePrefix("call_log_")
+                            val ok = sendPrivateOrSigned(
+                                host = target.first,
+                                port = target.second,
+                                targetDeviceId = peerDeviceId,
+                                targetPublicKey = target.third,
+                                type = SignalType.MISSED_CALL_SYNC,
+                                profile = profile,
+                                extra = JSONObject().apply {
+                                    put("callId", callId)
+                                    put("callType", msg.callType ?: CallType.VIDEO.name)
+                                    put("startedAt", msg.createdAt)
+                                    put("durationSeconds", msg.durationSeconds)
+                                    put("listenPort", localPort)
+                                }
+                            )
+                            if (ok) {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.DELIVERED)
+                            } else {
+                                repository.updateChatDeliveryStatus(msg.messageId, ChatDeliveryStatus.WAITING_FOR_ONLINE)
+                                break
+                            }
+                        }
+                        else -> {
+                            val ok = transmitQueuedMediaMessage(msg, profile, target)
+                            if (!ok && !cancelledTransfers.contains(msg.messageId)) {
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Pending queue sync for $peerDeviceId paused: ${e.message}")
+            } finally {
+                activeSyncPeers.remove(peerDeviceId)
+            }
         }
     }
 
@@ -1389,10 +1540,25 @@ class LocalNetworkSignaling(
                 SignalType.HELLO -> {
                     val peerPublic = payload.optBoolean("publicDiscoverable", true)
                     val peerCode = payload.optString("pairCode", "")
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
                     if (peerPublic || existingFriend != null) {
-                        recordDiscoveredPeer(senderDeviceId, senderUsername, senderPublicKey, remoteHost, senderPort, peerPublic, peerCode)
+                        recordDiscoveredPeer(
+                            deviceId = senderDeviceId,
+                            username = senderUsername,
+                            publicKey = senderPublicKey,
+                            host = remoteHost,
+                            port = senderPort,
+                            publicDiscoverable = peerPublic,
+                            pairCode = peerCode,
+                            appVersion = peerAppVersion,
+                            appVersionCode = peerAppVersionCode,
+                            githubRepoSlug = peerGithubRepo
+                        )
                     }
                     val mySettings = repository.settingsFlow.first()
+                    val myRepoSlug = mySettings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
                     if ((mySettings.publicDiscoverable || existingFriend != null) && senderPort > 0) {
                         sendSignedEnvelope(
                             host = remoteHost,
@@ -1403,6 +1569,9 @@ class LocalNetworkSignaling(
                                 put("listenPort", localPort)
                                 put("publicDiscoverable", mySettings.publicDiscoverable)
                                 put("pairCode", _myPairCode.value)
+                                put("appVersion", BuildConfig.VERSION_NAME)
+                                put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                                put("githubRepo", myRepoSlug)
                             }
                         )
                     }
@@ -1411,8 +1580,22 @@ class LocalNetworkSignaling(
                 SignalType.HELLO_ACK -> {
                     val peerPublic = payload.optBoolean("publicDiscoverable", true)
                     val peerCode = payload.optString("pairCode", "")
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
                     if (peerPublic || existingFriend != null) {
-                        recordDiscoveredPeer(senderDeviceId, senderUsername, senderPublicKey, remoteHost, senderPort, peerPublic, peerCode)
+                        recordDiscoveredPeer(
+                            deviceId = senderDeviceId,
+                            username = senderUsername,
+                            publicKey = senderPublicKey,
+                            host = remoteHost,
+                            port = senderPort,
+                            publicDiscoverable = peerPublic,
+                            pairCode = peerCode,
+                            appVersion = peerAppVersion,
+                            appVersionCode = peerAppVersionCode,
+                            githubRepoSlug = peerGithubRepo
+                        )
                     }
                 }
 
@@ -1600,19 +1783,23 @@ class LocalNetworkSignaling(
                 SignalType.CHAT_TEXT -> {
                     val msgId = payload.getString("messageId")
                     val text = payload.getString("text")
+                    val createdAt = payload.optLong("createdAt", System.currentTimeMillis())
                     val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
-                    val entity = ChatMessageEntity(
-                        messageId = msgId,
-                        peerDeviceId = senderDeviceId,
-                        senderDeviceId = senderDeviceId,
-                        isOutgoing = false,
-                        messageType = ChatMessageType.TEXT.name,
-                        textContent = text,
-                        deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
-                        isUnread = !isChatCurrentlyOpen,
-                        createdAt = System.currentTimeMillis()
-                    )
-                    repository.saveChatMessage(entity)
+                    val alreadyExists = repository.getChatMessageById(msgId) != null
+                    if (!alreadyExists) {
+                        val entity = ChatMessageEntity(
+                            messageId = msgId,
+                            peerDeviceId = senderDeviceId,
+                            senderDeviceId = senderDeviceId,
+                            isOutgoing = false,
+                            messageType = ChatMessageType.TEXT.name,
+                            textContent = text,
+                            deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                            isUnread = !isChatCurrentlyOpen,
+                            createdAt = createdAt
+                        )
+                        repository.saveChatMessage(entity)
+                    }
                     _typingPeers.update { it - senderDeviceId }
 
                     if (senderPort > 0) {
@@ -1626,7 +1813,7 @@ class LocalNetworkSignaling(
                             extra = JSONObject().apply { put("messageId", msgId) }
                         )
                     }
-                    if (!isChatCurrentlyOpen) {
+                    if (!alreadyExists && !isChatCurrentlyOpen) {
                         CallNotificationManager.showChatMessageNotification(
                             context = context,
                             peerDeviceId = senderDeviceId,
@@ -1640,6 +1827,41 @@ class LocalNetworkSignaling(
                     val msgId = payload.optString("messageId", "")
                     if (msgId.isNotBlank()) {
                         repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.DELIVERED)
+                    }
+                }
+
+                SignalType.MISSED_CALL_SYNC -> {
+                    val callId = payload.optString("callId", "")
+                    if (callId.isBlank()) return
+                    val callType = CallType.entries.firstOrNull { it.name == payload.optString("callType") }
+                        ?: CallType.VIDEO
+                    val startedAt = payload.optLong("startedAt", System.currentTimeMillis())
+                    val durationSeconds = payload.optLong("durationSeconds", 0L)
+                    val logId = "call_log_$callId"
+                    val alreadyExists = repository.getChatMessageById(logId) != null
+                    if (!alreadyExists) {
+                        val peerName = existingFriend?.username ?: senderUsername
+                        val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                        repository.recordCall(
+                            callId = callId,
+                            friendDeviceId = senderDeviceId,
+                            friendUsername = peerName,
+                            callType = callType,
+                            direction = CallDirection.INCOMING,
+                            status = CallStatus.MISSED,
+                            startedAt = startedAt,
+                            durationSeconds = durationSeconds,
+                            pendingPeerSync = false,
+                            isUnreadLog = !isChatCurrentlyOpen
+                        )
+                        if (!isChatCurrentlyOpen) {
+                            CallNotificationManager.showChatMessageNotification(
+                                context = context,
+                                peerDeviceId = senderDeviceId,
+                                peerUsername = peerName,
+                                previewText = if (callType == CallType.VIDEO) "Missed video call" else "Missed voice call"
+                            )
+                        }
                     }
                 }
 
@@ -1658,6 +1880,7 @@ class LocalNetworkSignaling(
                         totalChunks = payload.optInt("totalChunks", 1).coerceAtLeast(1),
                         durationSeconds = payload.optLong("durationSeconds", 0L),
                         isViewOnce = payload.optBoolean("isViewOnce", false),
+                        viewOnceDurationSeconds = payload.optLong("viewOnceDurationSeconds", 0L),
                         isVoiceNote = payload.optBoolean("isVoiceNote", mType == ChatMessageType.VOICE_NOTE)
                     )
                     _transferProgress.update { it + (msgId to 0.05f) }
@@ -1686,53 +1909,76 @@ class LocalNetworkSignaling(
                     if (buffer.peerDeviceId != senderDeviceId) return
                     _transferProgress.update { it - msgId }
 
-                    val out = ByteArrayOutputStream()
-                    for (i in 0 until buffer.totalChunks) {
-                        buffer.chunks[i]?.let { out.write(it) }
-                    }
-                    val bytes = out.toByteArray()
-                    val ext = when {
-                        buffer.mime.equals("image/gif", ignoreCase = true) -> "gif"
-                        buffer.messageType == ChatMessageType.IMAGE -> "jpg"
-                        buffer.messageType == ChatMessageType.VIDEO -> "mp4"
-                        buffer.messageType == ChatMessageType.VOICE_NOTE -> "m4a"
-                        buffer.messageType == ChatMessageType.AUDIO -> "mp3"
-                        else -> "bin"
-                    }
-                    // Strictly isolated per-peer subfolder!
-                    val savedFile = ChatMediaStorage.saveBytesToPrivateFile(
-                        context = context,
-                        bytes = bytes,
-                        fileName = buffer.fileName,
-                        fallbackExt = ext,
-                        peerId = senderDeviceId
-                    )
+                    val alreadyExists = repository.getChatMessageById(msgId) != null
+                    if (!alreadyExists) {
+                        val out = ByteArrayOutputStream()
+                        for (i in 0 until buffer.totalChunks) {
+                            buffer.chunks[i]?.let { out.write(it) }
+                        }
+                        val bytes = out.toByteArray()
+                        val ext = when {
+                            buffer.mime.equals("image/gif", ignoreCase = true) -> "gif"
+                            buffer.messageType == ChatMessageType.IMAGE -> "jpg"
+                            buffer.messageType == ChatMessageType.VIDEO -> "mp4"
+                            buffer.messageType == ChatMessageType.VOICE_NOTE -> "m4a"
+                            buffer.messageType == ChatMessageType.AUDIO -> "mp3"
+                            else -> "bin"
+                        }
+                        // Strictly isolated per-peer subfolder!
+                        val savedFile = ChatMediaStorage.saveBytesToPrivateFile(
+                            context = context,
+                            bytes = bytes,
+                            fileName = buffer.fileName,
+                            fallbackExt = ext,
+                            peerId = senderDeviceId
+                        )
 
-                    val mySettings = repository.settingsFlow.first()
-                    if (mySettings.saveChatMediaToGallery && !buffer.isViewOnce) {
-                        ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buffer.mime)
-                    }
+                        val mySettings = repository.settingsFlow.first()
+                        if (mySettings.saveChatMediaToGallery && !buffer.isViewOnce) {
+                            ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buffer.mime)
+                        }
 
-                    val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
-                    val entity = ChatMessageEntity(
-                        messageId = msgId,
-                        peerDeviceId = senderDeviceId,
-                        senderDeviceId = senderDeviceId,
-                        isOutgoing = false,
-                        messageType = buffer.messageType.name,
-                        textContent = buffer.caption,
-                        mediaPath = savedFile.absolutePath,
-                        mediaMime = buffer.mime,
-                        fileName = buffer.fileName,
-                        fileSizeBytes = savedFile.length(),
-                        durationSeconds = buffer.durationSeconds,
-                        isViewOnce = buffer.isViewOnce,
-                        deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
-                        isUnread = !isChatCurrentlyOpen,
-                        createdAt = System.currentTimeMillis(),
-                        isVoiceNote = buffer.isVoiceNote
-                    )
-                    repository.saveChatMessage(entity)
+                        val isChatCurrentlyOpen = activeOpenChatPeerId == senderDeviceId
+                        val entity = ChatMessageEntity(
+                            messageId = msgId,
+                            peerDeviceId = senderDeviceId,
+                            senderDeviceId = senderDeviceId,
+                            isOutgoing = false,
+                            messageType = buffer.messageType.name,
+                            textContent = buffer.caption,
+                            mediaPath = savedFile.absolutePath,
+                            mediaMime = buffer.mime,
+                            fileName = buffer.fileName,
+                            fileSizeBytes = savedFile.length(),
+                            durationSeconds = buffer.durationSeconds,
+                            isViewOnce = buffer.isViewOnce,
+                            deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                            isUnread = !isChatCurrentlyOpen,
+                            createdAt = System.currentTimeMillis(),
+                            isVoiceNote = buffer.isVoiceNote,
+                            viewOnceDurationSeconds = buffer.viewOnceDurationSeconds
+                        )
+                        repository.saveChatMessage(entity)
+
+                        if (!isChatCurrentlyOpen) {
+                            val label = when {
+                                buffer.isViewOnce && buffer.messageType == ChatMessageType.FILE -> "One-click file"
+                                buffer.isViewOnce -> "View-once media"
+                                buffer.mime.equals("image/gif", ignoreCase = true) -> "GIF"
+                                buffer.messageType == ChatMessageType.IMAGE -> "Photo"
+                                buffer.messageType == ChatMessageType.VIDEO -> "Video"
+                                buffer.isVoiceNote || buffer.messageType == ChatMessageType.VOICE_NOTE -> "Voice note"
+                                buffer.messageType == ChatMessageType.AUDIO -> "Audio track"
+                                else -> "File: ${buffer.fileName}"
+                            }
+                            CallNotificationManager.showChatMessageNotification(
+                                context = context,
+                                peerDeviceId = senderDeviceId,
+                                peerUsername = buffer.senderUsername,
+                                previewText = label
+                            )
+                        }
+                    }
 
                     if (senderPort > 0) {
                         sendPrivateOrSigned(
@@ -1743,23 +1989,6 @@ class LocalNetworkSignaling(
                             type = SignalType.CHAT_DELIVERED,
                             profile = myProfile,
                             extra = JSONObject().apply { put("messageId", msgId) }
-                        )
-                    }
-                    if (!isChatCurrentlyOpen) {
-                        val label = when {
-                            buffer.isViewOnce -> "View-once media"
-                            buffer.mime.equals("image/gif", ignoreCase = true) -> "GIF"
-                            buffer.messageType == ChatMessageType.IMAGE -> "Photo"
-                            buffer.messageType == ChatMessageType.VIDEO -> "Video"
-                            buffer.isVoiceNote || buffer.messageType == ChatMessageType.VOICE_NOTE -> "Voice note"
-                            buffer.messageType == ChatMessageType.AUDIO -> "Audio track"
-                            else -> "File: ${buffer.fileName}"
-                        }
-                        CallNotificationManager.showChatMessageNotification(
-                            context = context,
-                            peerDeviceId = senderDeviceId,
-                            peerUsername = buffer.senderUsername,
-                            previewText = label
                         )
                     }
                 }
@@ -1893,10 +2122,14 @@ class LocalNetworkSignaling(
         host: String,
         port: Int,
         publicDiscoverable: Boolean,
-        pairCode: String
+        pairCode: String,
+        appVersion: String = "",
+        appVersionCode: Int = 0,
+        githubRepoSlug: String = ""
     ) {
         if (port <= 0) return
         _discoveredPeers.update { current ->
+            val prev = current[deviceId]
             current + (deviceId to DiscoveredPeer(
                 deviceId = deviceId,
                 username = username,
@@ -1905,8 +2138,13 @@ class LocalNetworkSignaling(
                 port = port,
                 publicDiscoverable = publicDiscoverable,
                 pairCode = pairCode,
-                lastSeenAt = System.currentTimeMillis()
+                lastSeenAt = System.currentTimeMillis(),
+                appVersion = appVersion.ifBlank { prev?.appVersion.orEmpty() },
+                appVersionCode = if (appVersionCode > 0) appVersionCode else (prev?.appVersionCode ?: 0),
+                githubRepoSlug = githubRepoSlug.ifBlank { prev?.githubRepoSlug.orEmpty() }
             ))
         }
+        // Immediately flush any queued offline messages, media/files, or missed calls to this peer!
+        flushPendingForPeer(deviceId)
     }
 }

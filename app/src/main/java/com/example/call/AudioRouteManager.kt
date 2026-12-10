@@ -1,8 +1,10 @@
 package com.example.call
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -57,10 +59,58 @@ class AudioRouteManager(context: Context) {
     }
 
     private var commDeviceListener: Any? = null
+    private var audioFocusRequest: Any? = null
+    private var preferSpeakerForCurrentCall = true
+    private var lastSelectedEndpointId: Int? = null
+
+    private fun requestVoiceAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener { }
+                    .build()
+                audioFocusRequest = req
+                audioManager.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun abandonVoiceAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                (audioFocusRequest as? AudioFocusRequest)?.let {
+                    audioManager.abandonAudioFocusRequest(it)
+                }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(null)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     fun startForCall(defaultToSpeaker: Boolean) {
+        preferSpeakerForCurrentCall = defaultToSpeaker
+        lastSelectedEndpointId = null
+        requestVoiceAudioFocus()
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager.isMicrophoneMute = false
         } catch (_: Exception) {
         }
         if (!isMonitoring) {
@@ -80,8 +130,31 @@ class AudioRouteManager(context: Context) {
                 }
             }
         }
+        applyPreferredRoute(defaultToSpeaker)
+    }
+
+    /**
+     * Re-asserts MODE_IN_COMMUNICATION, unmuted mic, and the active communication device
+     * once WebRTC transitions to CONNECTED so OEM audio policies never drop call audio.
+     */
+    fun ensureActiveRoute() {
+        try {
+            if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
+            audioManager.isMicrophoneMute = false
+        } catch (_: Exception) {
+        }
+        val targetId = lastSelectedEndpointId
+        if (targetId != null && targetId > 0) {
+            selectEndpoint(targetId)
+        } else {
+            applyPreferredRoute(preferSpeakerForCurrentCall)
+        }
+    }
+
+    private fun applyPreferredRoute(defaultToSpeaker: Boolean) {
         refreshEndpoints()
-        // Automatically prefer connected Bluetooth/Wired headset; otherwise speaker for video, earpiece for audio
         val current = _state.value.availableEndpoints
         val preferred = current.firstOrNull {
             it.type == AudioEndpointType.BLUETOOTH ||
@@ -93,7 +166,12 @@ class AudioRouteManager(context: Context) {
             current.firstOrNull { it.type == AudioEndpointType.EARPIECE }
                 ?: current.firstOrNull { it.type == AudioEndpointType.SPEAKER }
         }
-        preferred?.let { selectEndpoint(it.id) }
+        if (preferred != null && preferred.id > 0) {
+            selectEndpoint(preferred.id)
+        } else {
+            setLegacySpeaker(defaultToSpeaker)
+            refreshEndpoints()
+        }
     }
 
     fun stopAfterCall() {
@@ -129,6 +207,8 @@ class AudioRouteManager(context: Context) {
             audioManager.mode = AudioManager.MODE_NORMAL
         } catch (_: Exception) {
         }
+        abandonVoiceAudioFocus()
+        lastSelectedEndpointId = null
         _state.value = AudioRouteState()
     }
 
@@ -161,13 +241,24 @@ class AudioRouteManager(context: Context) {
     }
 
     fun selectEndpoint(endpointId: Int) {
+        lastSelectedEndpointId = endpointId
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val target = audioManager.availableCommunicationDevices.firstOrNull { it.id == endpointId }
             if (target != null) {
                 try {
-                    audioManager.setCommunicationDevice(target)
+                    val ok = audioManager.setCommunicationDevice(target)
+                    if (!ok && target.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        setLegacySpeaker(true)
+                    }
                 } catch (_: Exception) {
+                    if (target.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                        setLegacySpeaker(true)
+                    }
                 }
+            } else {
+                val fallback = _state.value.availableEndpoints.firstOrNull { it.id == endpointId }
+                if (fallback?.type == AudioEndpointType.SPEAKER) setLegacySpeaker(true)
+                else if (fallback?.type == AudioEndpointType.EARPIECE) setLegacySpeaker(false)
             }
         } else {
             val endpoint = _state.value.availableEndpoints.firstOrNull { it.id == endpointId }
@@ -321,11 +412,10 @@ class AudioRouteManager(context: Context) {
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> AudioEndpointType.WIRED_HEADSET
             AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_USB_DEVICE -> AudioEndpointType.USB_HEADSET
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> AudioEndpointType.BLUETOOTH
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> AudioEndpointType.BLUETOOTH
             else -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                    type == AudioDeviceInfo.TYPE_BLE_HEADSET
                 ) {
                     AudioEndpointType.BLUETOOTH
                 } else {

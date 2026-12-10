@@ -25,6 +25,7 @@ import com.example.data.local.SettingsDataStore
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.data.local.VideoQualityPreset
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -152,7 +153,9 @@ class PulseCallRepository(
         direction: CallDirection,
         status: CallStatus,
         startedAt: Long,
-        durationSeconds: Long
+        durationSeconds: Long,
+        pendingPeerSync: Boolean = false,
+        isUnreadLog: Boolean = false
     ): CallRecordEntity {
         val entity = CallRecordEntity(
             callId = callId,
@@ -183,8 +186,8 @@ class PulseCallRepository(
                 messageType = ChatMessageType.CALL_LOG.name,
                 textContent = label,
                 durationSeconds = durationSeconds,
-                deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
-                isUnread = false,
+                deliveryStatus = if (pendingPeerSync) ChatDeliveryStatus.WAITING_FOR_ONLINE.name else ChatDeliveryStatus.DELIVERED.name,
+                isUnread = isUnreadLog,
                 createdAt = startedAt,
                 callType = callType.name,
                 callEndAt = endAt
@@ -198,6 +201,15 @@ class PulseCallRepository(
         dao.upsertChatMessage(message)
     }
 
+    suspend fun getChatMessageById(messageId: String): ChatMessageEntity? =
+        dao.getChatMessageById(messageId)
+
+    suspend fun getPendingOutgoingMessagesForPeer(peerDeviceId: String): List<ChatMessageEntity> =
+        dao.getPendingOutgoingMessagesForPeer(peerDeviceId)
+
+    suspend fun getPeersWithPendingOutgoingMessages(): List<String> =
+        dao.getPeersWithPendingOutgoingMessages()
+
     suspend fun updateChatDeliveryStatus(messageId: String, status: ChatDeliveryStatus) {
         dao.updateChatDeliveryStatus(messageId, status.name)
     }
@@ -210,6 +222,24 @@ class PulseCallRepository(
         val msg = dao.getChatMessageById(messageId) ?: return
         ChatMediaStorage.secureDelete(msg.mediaPath)
         dao.markViewOnceConsumed(messageId)
+    }
+
+    /**
+     * Immediately marks a One-Click View-Once file as expired in Room (so UI flips to
+     * "This file is expired" right away and blocks re-opening), then deletes the private file
+     * after [delayDeleteMillis] so the external viewer/installer finishes reading via FileProvider.
+     */
+    suspend fun consumeViewOnceMessageDelayedDelete(
+        messageId: String,
+        delayDeleteMillis: Long = 10_000L
+    ) {
+        val msg = dao.getChatMessageById(messageId) ?: return
+        val pathToWipe = msg.mediaPath
+        dao.markViewOnceConsumed(messageId)
+        if (!pathToWipe.isNullOrBlank()) {
+            delay(delayDeleteMillis.coerceIn(500L, 300_000L))
+            ChatMediaStorage.secureDelete(pathToWipe)
+        }
     }
 
     suspend fun deleteCallRecordsByIds(callIds: List<String>) {

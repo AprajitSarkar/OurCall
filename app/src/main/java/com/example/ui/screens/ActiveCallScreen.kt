@@ -23,6 +23,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,8 +55,6 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneInTalk
-import androidx.compose.material.icons.filled.PresentToAll
-import androidx.compose.material.icons.filled.StopScreenShare
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
@@ -75,6 +74,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -157,12 +157,13 @@ fun ActiveCallScreen(
     onRemoteToggleCameraPower: () -> Unit,
     onTogglePrivacyShield: () -> Unit,
     onEnterPipMode: () -> Unit,
-    onShareInCallMedia: (Uri, InCallMediaKind, Boolean) -> Unit,
+    onShareInCallMedia: (Uri, InCallMediaKind, Boolean, Long) -> Unit,
     onAcceptFileOffer: () -> Unit,
     onDeclineFileOffer: () -> Unit,
     onCancelInCallTransfer: () -> Unit,
     onDismissInCallPopup: () -> Unit,
     onSaveInCallPopup: () -> Unit,
+    onOpenOneClickInCallPopupFile: () -> Unit,
     onMinimize: () -> Unit,
     onEndCall: () -> Unit
 ) {
@@ -201,21 +202,22 @@ fun ActiveCallScreen(
     var showMoreSheet by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
     var shareViewOnce by remember { mutableStateOf(false) }
+    var shareTimerSeconds by remember { mutableLongStateOf(0L) }
     var showSafetyDialog by remember { mutableStateOf(false) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.IMAGE, shareViewOnce)
+        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.IMAGE, shareViewOnce, shareTimerSeconds)
     }
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.VIDEO, shareViewOnce)
+        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.VIDEO, shareViewOnce, shareTimerSeconds)
     }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.AUDIO, shareViewOnce)
+        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.AUDIO, shareViewOnce, shareTimerSeconds)
     }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.FILE, false)
+        if (uri != null) onShareInCallMedia(uri, InCallMediaKind.FILE, shareViewOnce, shareTimerSeconds)
     }
 
     val isVideoActive = callState.callType == CallType.VIDEO &&
@@ -319,8 +321,12 @@ fun ActiveCallScreen(
             callState = callState,
             onDismiss = { showMoreSheet = false },
             onUpdateQuality = onUpdateQuality,
+            onSwitchLocalCamera = onSwitchCamera,
+            onToggleLocalVideo = onToggleVideo,
             onRemoteFlipCamera = onRemoteFlipCamera,
             onRemoteToggleCameraPower = onRemoteToggleCameraPower,
+            onRequestScreenShare = onRequestScreenShare,
+            onStopScreenShare = onStopScreenShare,
             onTogglePrivacyShield = onTogglePrivacyShield,
             onEnterPipMode = onEnterPipMode
         )
@@ -329,7 +335,12 @@ fun ActiveCallScreen(
     if (showShareSheet) {
         InCallShareSheet(
             viewOnce = shareViewOnce,
-            onToggleViewOnce = { shareViewOnce = it },
+            timerSeconds = shareTimerSeconds,
+            onToggleViewOnce = { enabled ->
+                shareViewOnce = enabled
+                if (!enabled) shareTimerSeconds = 0L
+            },
+            onTimerSecondsChanged = { shareTimerSeconds = it },
             onDismiss = { showShareSheet = false },
             onPickKind = { kind ->
                 when (kind) {
@@ -354,10 +365,33 @@ fun ActiveCallScreen(
         )
     }
 
+    val canSwipeUpForMore = callState.phase != CallPhase.INCOMING_RINGING &&
+        callState.phase != CallPhase.ENDED &&
+        callState.inCallPopupMedia == null
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(CallBackdropTop, CallBackdropMid, CallBackdropBottom)))
+            .pointerInput(canSwipeUpForMore) {
+                if (!canSwipeUpForMore) return@pointerInput
+                var verticalDrag = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { verticalDrag = 0f },
+                    onDragEnd = {
+                        if (verticalDrag < -72f) {
+                            hudVisible = true
+                            hudInteractionTick++
+                            showMoreSheet = true
+                        }
+                        verticalDrag = 0f
+                    },
+                    onDragCancel = { verticalDrag = 0f },
+                    onVerticalDrag = { _, dragAmount ->
+                        verticalDrag += dragAmount
+                    }
+                )
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -668,97 +702,123 @@ fun ActiveCallScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 20.dp)
+                    .padding(horizontal = 12.dp, vertical = 14.dp)
             ) {
-                Surface(
-                    color = CallHudGlass,
-                    shape = RoundedCornerShape(34.dp),
-                    modifier = Modifier.border(1.dp, CallHudGlassBorder, RoundedCornerShape(34.dp))
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        color = CallHudGlass,
+                        shape = RoundedCornerShape(34.dp),
+                        modifier = Modifier.border(1.dp, CallHudGlassBorder, RoundedCornerShape(34.dp))
                     ) {
-                        if (callState.callType == CallType.VIDEO) {
-                            CallControlButton(
-                                icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                                contentDescription = "Toggle camera",
-                                active = !callState.isVideoEnabled,
-                                testTag = "toggle_video_button",
-                                onClick = { hudInteractionTick++; onToggleVideo() }
-                            )
-                        }
-
-                        CallControlButton(
-                            icon = if (callState.isLocalScreenSharing) Icons.Filled.StopScreenShare else Icons.Filled.PresentToAll,
-                            contentDescription = if (callState.isLocalScreenSharing) "Stop screen share" else "Share screen",
-                            active = callState.isLocalScreenSharing,
-                            testTag = "screen_share_button",
-                            onClick = {
-                                hudInteractionTick++
-                                if (callState.isLocalScreenSharing) onStopScreenShare() else onRequestScreenShare()
-                            }
-                        )
-
-                        CallControlButton(
-                            icon = Icons.Filled.AttachFile,
-                            contentDescription = "Share media or file",
-                            active = false,
-                            testTag = "in_call_share_button",
-                            onClick = { hudInteractionTick++; showShareSheet = true }
-                        )
-
-                        CallControlButton(
-                            icon = if (callState.isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                            contentDescription = if (callState.isMuted) stringResource(R.string.action_unmute) else stringResource(R.string.action_mute),
-                            active = callState.isMuted,
-                            testTag = "mute_button",
-                            onClick = { hudInteractionTick++; onToggleMute() }
-                        )
-
-                        val activeAudioIcon = when (callState.audioRoute.activeEndpoint?.type) {
-                            AudioEndpointType.BLUETOOTH -> Icons.Filled.BluetoothAudio
-                            AudioEndpointType.WIRED_HEADSET -> Icons.Filled.Headset
-                            AudioEndpointType.USB_HEADSET -> Icons.Filled.Usb
-                            AudioEndpointType.SPEAKER -> Icons.Filled.VolumeUp
-                            else -> Icons.Filled.PhoneInTalk
-                        }
-                        CallControlButton(
-                            icon = activeAudioIcon,
-                            contentDescription = stringResource(R.string.action_audio_devices),
-                            active = callState.audioRoute.isSpeakerOn ||
-                                callState.audioRoute.activeEndpoint?.type == AudioEndpointType.BLUETOOTH,
-                            testTag = "audio_route_button",
-                            onClick = { hudInteractionTick++; showAudioSheet = true }
-                        )
-
-                        val endCallDesc = stringResource(R.string.action_end_call)
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .springPressScale(pressedScale = 0.88f, onClick = onEndCall)
-                                .clip(CircleShape)
-                                .background(CallCrimsonDark)
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription = endCallDesc
-                                }
-                                .testTag("end_call_button"),
-                            contentAlignment = Alignment.Center
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Filled.CallEnd, contentDescription = null, tint = Color.White, modifier = Modifier.size(25.dp))
+                            if (callState.callType == CallType.VIDEO) {
+                                CallControlButton(
+                                    icon = if (callState.isVideoEnabled) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
+                                    contentDescription = "Toggle camera",
+                                    active = !callState.isVideoEnabled,
+                                    testTag = "toggle_video_button",
+                                    onClick = { hudInteractionTick++; onToggleVideo() }
+                                )
+                            }
+
+                            CallControlButton(
+                                icon = Icons.Filled.AttachFile,
+                                contentDescription = "Share media or file",
+                                active = false,
+                                testTag = "in_call_share_button",
+                                onClick = { hudInteractionTick++; showShareSheet = true }
+                            )
+
+                            CallControlButton(
+                                icon = if (callState.isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
+                                contentDescription = if (callState.isMuted) stringResource(R.string.action_unmute) else stringResource(R.string.action_mute),
+                                active = callState.isMuted,
+                                testTag = "mute_button",
+                                onClick = { hudInteractionTick++; onToggleMute() }
+                            )
+
+                            val activeAudioIcon = when (callState.audioRoute.activeEndpoint?.type) {
+                                AudioEndpointType.BLUETOOTH -> Icons.Filled.BluetoothAudio
+                                AudioEndpointType.WIRED_HEADSET -> Icons.Filled.Headset
+                                AudioEndpointType.USB_HEADSET -> Icons.Filled.Usb
+                                AudioEndpointType.SPEAKER -> Icons.Filled.VolumeUp
+                                else -> Icons.Filled.PhoneInTalk
+                            }
+                            CallControlButton(
+                                icon = activeAudioIcon,
+                                contentDescription = stringResource(R.string.action_audio_devices),
+                                active = callState.audioRoute.isSpeakerOn ||
+                                    callState.audioRoute.activeEndpoint?.type == AudioEndpointType.BLUETOOTH,
+                                testTag = "audio_route_button",
+                                onClick = { hudInteractionTick++; showAudioSheet = true }
+                            )
+
+                            val endCallDesc = stringResource(R.string.action_end_call)
+                            Box(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .springPressScale(pressedScale = 0.88f, onClick = onEndCall)
+                                    .clip(CircleShape)
+                                    .background(CallCrimsonDark)
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription = endCallDesc
+                                    }
+                                    .testTag("end_call_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Filled.CallEnd, contentDescription = null, tint = Color.White, modifier = Modifier.size(25.dp))
+                            }
+                        }
+                    }
+
+                    // Swipe-up affordance pill to open the controls & telemetry sheet
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                hudInteractionTick++
+                                showMoreSheet = true
+                            }
+                            .padding(horizontal = 14.dp, vertical = 2.dp)
+                            .testTag("swipe_up_controls_handle"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 36.dp, height = 4.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.42f))
+                            )
+                            Text(
+                                text = "Swipe up for controls",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.65f)
+                            )
                         }
                     }
                 }
             }
         }
 
-        // 6. Full-screen In-Call Shared Media Popup Viewer (Image / Video / Audio)
+        // 6. Full-screen In-Call Shared Media Popup Viewer (Image / Video / Audio / One-Click File)
         callState.inCallPopupMedia?.let { popup ->
             InCallPopupOverlay(
                 media = popup,
+                isPrivacyShieldActive = callState.isPrivacyShieldActive,
                 onSave = onSaveInCallPopup,
+                onOpenOneClickFile = onOpenOneClickInCallPopupFile,
                 onDismiss = onDismissInCallPopup
             )
         }

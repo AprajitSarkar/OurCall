@@ -185,6 +185,45 @@ class GitHubUpdateManager(
         }
     }
 
+    /**
+     * Opens the verified GitHub Releases page suggested by a peer running a newer OurCall version.
+     * Uses `Intent.ACTION_VIEW` to comply with Android/Google Play security policies (no in-app sideloading).
+     */
+    fun openPeerSuggestedRelease(
+        context: Context,
+        peerRepoSlug: String,
+        fallbackLocalRepoSlug: String
+    ): Boolean {
+        val resolvedSlug = normalizeRepoSlug(
+            peerRepoSlug.ifBlank { fallbackLocalRepoSlug }.ifBlank { BuildConfig.GITHUB_REPO }
+        )
+        if (!isValidRepoSlug(resolvedSlug)) return false
+
+        if (isValidRepoSlug(peerRepoSlug) && fallbackLocalRepoSlug.isBlank()) {
+            scope.launch {
+                repository.setGithubRepoSlug(resolvedSlug)
+                checkForUpdatesInternal(manual = false)
+            }
+        }
+
+        val targetUrl = _state.value.availableUpdate
+            ?.takeIf { normalizeRepoSlug(it.repoSlug).equals(resolvedSlug, ignoreCase = true) }
+            ?.let { it.apkDownloadUrl?.takeIf { u -> isVerifiedGitHubUrl(u) } ?: it.releasePageUrl }
+            ?.takeIf { isVerifiedGitHubUrl(it) }
+            ?: "https://github.com/$resolvedSlug/releases/latest"
+
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (e: Exception) {
+            AppDiagnosticsLogger.logError("Updates", "Failed to open peer-suggested release URL", e)
+            false
+        }
+    }
+
     private suspend fun checkForUpdatesInternal(manual: Boolean): String {
         val settings = repository.settingsFlow.first()
         val slug = normalizeRepoSlug(settings.githubRepoSlug)

@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.PulseCallApp
 import com.example.call.ActiveCallUiState
 import com.example.call.CallSessionCoordinator
@@ -41,9 +42,19 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+
+data class PeerVersionUpdateNotice(
+    val peerDeviceId: String,
+    val peerUsername: String,
+    val peerVersion: String,
+    val peerVersionCode: Int,
+    val peerGithubRepo: String
+)
 
 data class InviteSessionUiState(
     val isGenerating: Boolean = false,
@@ -97,6 +108,48 @@ class PulseCallViewModel(
 
     private val _inviteUiState = MutableStateFlow(InviteSessionUiState())
     val inviteUiState: StateFlow<InviteSessionUiState> = _inviteUiState.asStateFlow()
+
+    private val dismissedPeerVersions = MutableStateFlow<Set<String>>(emptySet())
+
+    val peerNewerVersionPrompt: StateFlow<PeerVersionUpdateNotice?> = combine(
+        discoveredPeers,
+        activeCall,
+        dismissedPeerVersions
+    ) { peers, call, dismissed ->
+        val localCode = BuildConfig.OURCALL_VERSION_CODE
+        val callPeerNotice = if (
+            call.peerDeviceId.isNotBlank() &&
+            call.peerTelemetry.appVersionCode > localCode &&
+            call.peerTelemetry.appVersion.isNotBlank()
+        ) {
+            PeerVersionUpdateNotice(
+                peerDeviceId = call.peerDeviceId,
+                peerUsername = call.peerUsername.ifBlank { "Peer" },
+                peerVersion = call.peerTelemetry.appVersion,
+                peerVersionCode = call.peerTelemetry.appVersionCode,
+                peerGithubRepo = call.peerTelemetry.githubRepoSlug
+            )
+        } else null
+
+        val candidate = callPeerNotice ?: peers.values
+            .filter { it.appVersionCode > localCode && it.appVersion.isNotBlank() }
+            .maxByOrNull { it.appVersionCode }
+            ?.let { peer ->
+                PeerVersionUpdateNotice(
+                    peerDeviceId = peer.deviceId,
+                    peerUsername = peer.username.ifBlank { "Peer" },
+                    peerVersion = peer.appVersion,
+                    peerVersionCode = peer.appVersionCode,
+                    peerGithubRepo = peer.githubRepoSlug
+                )
+            }
+
+        if (candidate != null && "${candidate.peerDeviceId}_${candidate.peerVersionCode}" !in dismissed) {
+            candidate
+        } else {
+            null
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
 
     private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 24)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
@@ -254,7 +307,8 @@ class PulseCallViewModel(
         mimeType: String,
         caption: String,
         isViewOnce: Boolean,
-        durationSeconds: Long
+        durationSeconds: Long,
+        viewOnceDurationSeconds: Long = 0L
     ) {
         localSignaling.sendChatMedia(
             peerDeviceId = peerDeviceId,
@@ -263,7 +317,8 @@ class PulseCallViewModel(
             mimeType = mimeType,
             caption = caption,
             isViewOnce = isViewOnce,
-            durationSeconds = durationSeconds
+            durationSeconds = durationSeconds,
+            viewOnceDurationSeconds = viewOnceDurationSeconds
         )
     }
 
@@ -274,6 +329,13 @@ class PulseCallViewModel(
     fun consumeViewOnce(messageId: String) {
         viewModelScope.launch {
             repository.consumeViewOnceMessage(messageId)
+        }
+    }
+
+    fun consumeOneClickFile(messageId: String, timerSeconds: Long) {
+        viewModelScope.launch {
+            val delayMs = timerSeconds.coerceAtLeast(10L).coerceAtMost(300L) * 1000L
+            repository.consumeViewOnceMessageDelayedDelete(messageId, delayMs)
         }
     }
 
@@ -502,6 +564,26 @@ class PulseCallViewModel(
         val opened = updateManager.openExternalReleaseUrl(context, release)
         if (!opened) {
             _snackbarMessages.tryEmit("Unable to open GitHub release link in browser")
+        }
+    }
+
+    fun dismissPeerVersionPrompt() {
+        val notice = peerNewerVersionPrompt.value ?: return
+        dismissedPeerVersions.update { it + "${notice.peerDeviceId}_${notice.peerVersionCode}" }
+    }
+
+    fun acceptPeerVersionUpdate(context: Context) {
+        val notice = peerNewerVersionPrompt.value ?: return
+        dismissedPeerVersions.update { it + "${notice.peerDeviceId}_${notice.peerVersionCode}" }
+        val opened = updateManager.openPeerSuggestedRelease(
+            context = context,
+            peerRepoSlug = notice.peerGithubRepo,
+            fallbackLocalRepoSlug = settings.value.githubRepoSlug
+        )
+        if (!opened) {
+            _snackbarMessages.tryEmit(
+                "Link your GitHub repo in Settings to download OurCall v${notice.peerVersion}"
+            )
         }
     }
 
