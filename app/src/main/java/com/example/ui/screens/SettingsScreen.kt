@@ -599,7 +599,7 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "Installed: v${BuildConfig.VERSION_NAME} (Build #${BuildConfig.OURCALL_BUILD_NUMBER} • ${BuildConfig.OURCALL_BUILD_SHA})" +
+                            text = "Installed Version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.OURCALL_VERSION_CODE} • ${BuildConfig.OURCALL_BUILD_SHA})" +
                                 if (updateState.statusMessage.isNotBlank()) "\n${updateState.statusMessage}" else "",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = MonoFontFamily,
@@ -680,6 +680,28 @@ fun SettingsScreen(
                             imageVector = Icons.Filled.ChevronRight,
                             contentDescription = "Open Diagnostics Logs",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FullHairline()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "OurCall v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Version Code ${BuildConfig.OURCALL_VERSION_CODE} • Commit ${BuildConfig.OURCALL_BUILD_SHA}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = MonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
                         )
                     }
                 }

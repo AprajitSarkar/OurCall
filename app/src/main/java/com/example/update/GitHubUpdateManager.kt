@@ -45,6 +45,8 @@ data class GitHubReleaseInfo(
     val repoSlug: String,
     val title: String,
     val tagName: String,
+    val versionName: String,
+    val versionCode: Int,
     val buildNumber: Int,
     val releaseNotes: String,
     val releasePageUrl: String,
@@ -81,7 +83,8 @@ class GitHubUpdateManager(
         private const val BACKGROUND_POLL_INTERVAL_MS = 15L * 60L * 1000L // 15 minutes
         private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
         private val BUILD_NUMBER_REGEX = Regex("build:(\\d+)", RegexOption.IGNORE_CASE)
-        private val VERSION_BUILD_REGEX = Regex("v?\\d+\\.\\d+\\.(\\d+)")
+        private val VERSION_CODE_REGEX = Regex("versionCode:(\\d+)", RegexOption.IGNORE_CASE)
+        private val SEMVER_REGEX = Regex("v?(\\d+)\\.(\\d+)\\.(\\d+)(?:\\.(\\d+))?")
 
         fun normalizeRepoSlug(raw: String): String {
             val trimmed = raw.trim()
@@ -229,7 +232,7 @@ class GitHubUpdateManager(
                 }
                 "Update available: ${release.title}"
             } else {
-                val msg = "You're up to date (Build #${BuildConfig.OURCALL_BUILD_NUMBER})"
+                val msg = "You're up to date (v${BuildConfig.VERSION_NAME})"
                 _state.update {
                     it.copy(
                         isChecking = false,
@@ -292,16 +295,20 @@ class GitHubUpdateManager(
             }
         }
 
-        val parsedBuild = parseBuildNumber(title, body, tagName)
+        val parsedVersionName = parseVersionName(tagName, title, body)
+        val parsedVersionCode = parseVersionCode(body)
+        val parsedBuild = parseBuildNumber(tagName, title, body)
         val publishedMs = parseIso8601Millis(assetUpdatedIso).takeIf { it > 0L }
             ?: parseIso8601Millis(publishedIso)
-        val releaseKey = "${tagName}_${parsedBuild}_${assetUpdatedIso}"
+        val releaseKey = "${tagName}_${parsedVersionName}_${parsedVersionCode}_${parsedBuild}_${assetUpdatedIso}"
 
         return GitHubReleaseInfo(
             releaseKey = releaseKey,
             repoSlug = repoSlug,
             title = title,
             tagName = tagName,
+            versionName = parsedVersionName.ifBlank { tagName.removePrefix("v") },
+            versionCode = parsedVersionCode,
             buildNumber = parsedBuild,
             releaseNotes = body.ifBlank { "New OurCall release published on GitHub." },
             releasePageUrl = htmlUrl,
@@ -332,21 +339,68 @@ class GitHubUpdateManager(
         }
     }
 
-    private fun parseBuildNumber(title: String, body: String, tagName: String): Int {
+    private fun parseVersionName(tagName: String, title: String, body: String): String {
+        val match = SEMVER_REGEX.find(tagName) ?: SEMVER_REGEX.find(title) ?: SEMVER_REGEX.find(body)
+        if (match != null) {
+            val major = match.groupValues[1]
+            val minor = match.groupValues[2]
+            val patch = match.groupValues[3]
+            val build = match.groupValues.getOrNull(4).orEmpty()
+            return if (build.isNotBlank()) "$major.$minor.$patch.$build" else "$major.$minor.$patch"
+        }
+        return ""
+    }
+
+    private fun parseVersionCode(body: String): Int {
+        return VERSION_CODE_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun parseBuildNumber(tagName: String, title: String, body: String): Int {
         BUILD_NUMBER_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
-        VERSION_BUILD_REGEX.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
-        VERSION_BUILD_REGEX.find(tagName)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        val match = SEMVER_REGEX.find(tagName) ?: SEMVER_REGEX.find(title)
+        match?.groupValues?.getOrNull(4)?.toIntOrNull()?.let { return it }
+        return 0
+    }
+
+    private fun parseVersionTuple(versionStr: String): List<Int>? {
+        val match = SEMVER_REGEX.find(versionStr) ?: return null
+        return listOf(
+            match.groupValues[1].toIntOrNull() ?: 0,
+            match.groupValues[2].toIntOrNull() ?: 0,
+            match.groupValues[3].toIntOrNull() ?: 0,
+            match.groupValues.getOrNull(4)?.toIntOrNull() ?: 0
+        )
+    }
+
+    private fun compareVersionTuples(a: List<Int>, b: List<Int>): Int {
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val va = a.getOrElse(i) { 0 }
+            val vb = b.getOrElse(i) { 0 }
+            if (va != vb) return va.compareTo(vb)
+        }
         return 0
     }
 
     private fun isRemoteReleaseNewer(remote: GitHubReleaseInfo): Boolean {
+        // 1. Primary: exact Android versionCode comparison
+        val localCode = BuildConfig.OURCALL_VERSION_CODE
+        if (remote.versionCode > 0) {
+            return remote.versionCode > localCode
+        }
+        // 2. Semantic version tuple comparison (e.g. 1.1.0.5 vs 1.1.0 or 1.2.0 vs 1.1.0.9)
+        val remoteTuple = parseVersionTuple(remote.versionName)
+        val localTuple = parseVersionTuple(BuildConfig.VERSION_NAME)
+        if (remoteTuple != null && localTuple != null) {
+            val cmp = compareVersionTuples(remoteTuple, localTuple)
+            if (cmp != 0) return cmp > 0
+        }
+        // 3. Fallback: CI build number comparison
         val localBuild = BuildConfig.OURCALL_BUILD_NUMBER
         if (remote.buildNumber > 0) {
             if (remote.buildNumber > localBuild) return true
             if (remote.buildNumber < localBuild) return false
         }
-        // Fallback when release uses a static tag like "latest" without a build number:
-        // compare release upload timestamp against this app's installation/update time (+2 min grace)
+        // 4. Last fallback: release asset upload time vs app install time (+2 min grace)
         val installedAt = getInstalledUpdateTimeMillis()
         return remote.publishedAtMillis > installedAt + 120_000L
     }

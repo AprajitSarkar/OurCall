@@ -16,13 +16,26 @@ android {
     applicationId = "com.aistudio.pulsecall.vkpqrm"
     minSdk = 24
     targetSdk = 36
-    val ciBuildNumber = (findProperty("OURCALL_BUILD_NUMBER") as? String)?.toIntOrNull() ?: 1
+    val appVersionMajor = 1
+    val appVersionMinor = 1
+    val appVersionPatch = 0
+    val ciBuildNumber = (findProperty("OURCALL_BUILD_NUMBER") as? String)?.toIntOrNull() ?: 0
     val ciGithubRepo = (findProperty("OURCALL_GITHUB_REPO") as? String)?.trim().orEmpty()
     val ciBuildSha = (findProperty("OURCALL_BUILD_SHA") as? String)?.trim().orEmpty().ifBlank { "local" }
-    versionCode = ciBuildNumber
-    versionName = if (ciBuildNumber > 1) "1.0.$ciBuildNumber" else "1.0"
+
+    val baseVersionName = "$appVersionMajor.$appVersionMinor.$appVersionPatch"
+    val fullVersionName = if (ciBuildNumber > 0) "$baseVersionName.$ciBuildNumber" else baseVersionName
+    val computedVersionCode = (appVersionMajor * 10_000_000) +
+      (appVersionMinor * 100_000) +
+      (appVersionPatch * 1_000) +
+      ciBuildNumber
+
+    versionCode = computedVersionCode
+    versionName = fullVersionName
 
     buildConfigField("String", "GITHUB_REPO", "\"$ciGithubRepo\"")
+    buildConfigField("String", "OURCALL_BASE_VERSION", "\"$baseVersionName\"")
+    buildConfigField("int", "OURCALL_VERSION_CODE", "$computedVersionCode")
     buildConfigField("int", "OURCALL_BUILD_NUMBER", "$ciBuildNumber")
     buildConfigField("String", "OURCALL_BUILD_SHA", "\"$ciBuildSha\"")
 

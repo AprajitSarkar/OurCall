@@ -41,8 +41,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.R
 import com.example.ui.theme.EmeraldPrimaryDark
+import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.ObsidianBackground
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -146,23 +148,34 @@ fun SplashScreen(
             )
         }
 
-        Row(
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .graphicsLayer { alpha = titleAlpha.value },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Filled.Lock,
-                contentDescription = null,
-                tint = EmeraldPrimaryDark,
-                modifier = Modifier.size(13.dp)
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = EmeraldPrimaryDark,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = stringResource(R.string.splash_tagline),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.56f)
+                )
+            }
             Text(
-                text = stringResource(R.string.splash_tagline),
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.56f)
+                text = "v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = MonoFontFamily,
+                color = Color.White.copy(alpha = 0.42f)
             )
         }
     }

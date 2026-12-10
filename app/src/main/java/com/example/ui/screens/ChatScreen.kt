@@ -44,12 +44,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -494,6 +497,7 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -664,6 +668,7 @@ fun ChatScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 20.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
@@ -695,9 +700,17 @@ fun ChatScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         OurCallWallpaperCanvas(modifier = Modifier.fillMaxSize())
 
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val imeBottomPx = WindowInsets.ime.getBottom(density)
+        LaunchedEffect(imeBottomPx) {
+            if (imeBottomPx > 0 && messages.isNotEmpty() && !inSelectionMode) {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
+        }
+
         Scaffold(
             containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.navigationBars,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 Column(modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainer)) {
                     CustomAppStatusRow()
@@ -790,10 +803,13 @@ fun ChatScreen(
             bottomBar = {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .imePadding()
+                    modifier = Modifier.fillMaxWidth()
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                    ) {
                     if (isRecordingVoice) {
                         Row(
                             modifier = Modifier
@@ -951,6 +967,7 @@ fun ChatScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             }
@@ -1564,7 +1581,7 @@ private fun PreSendMediaOverlay(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .imePadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
         ) {
             CustomAppStatusRow(contentColor = Color.White)
             Row(

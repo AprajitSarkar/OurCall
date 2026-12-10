@@ -223,7 +223,7 @@ fun AppUpdateScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "v${BuildConfig.VERSION_NAME} (#${BuildConfig.OURCALL_BUILD_NUMBER})",
+                                        text = "v${BuildConfig.VERSION_NAME}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontFamily = MonoFontFamily,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -235,11 +235,7 @@ fun AppUpdateScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
-                                        text = if (release.buildNumber > 0) {
-                                            "${release.tagName} (#${release.buildNumber})"
-                                        } else {
-                                            release.tagName
-                                        },
+                                        text = "v${release.versionName.removePrefix("v")}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontFamily = MonoFontFamily,
                                         fontWeight = FontWeight.Bold,
