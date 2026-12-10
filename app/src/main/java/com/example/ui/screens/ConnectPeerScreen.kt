@@ -1,14 +1,10 @@
 package com.example.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.graphics.Bitmap
+import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,32 +14,39 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.MeetingRoom
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,14 +54,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.crypto.CryptoManager
+import com.example.R
 import com.example.data.local.CallType
 import com.example.data.local.FriendEntity
 import com.example.p2p.DiscoveredPeer
@@ -68,348 +76,600 @@ import com.example.ui.components.HairlineDivider
 import com.example.ui.theme.MonoFontFamily
 
 /**
- * Clean flat Signal/WhatsApp-style Zero-Server QR & Invite Code pairing screen
- * for establishing direct 1-to-1 E2EE WebRTC calls across any network without servers.
+ * Pair & Room tab:
+ * - Collapsible "Pair Device" card (collapsed by default, resists IME squeeze) featuring a
+ *   swipeable HorizontalPager toggling between your 5-digit pairing code (Copy/New/Share)
+ *   and your signed QR code, plus 5-digit / QR friend entry.
+ * - Collapsible "Join or Create Room" card (collapsed by default) for multi-participant lobbies.
+ * - Cross-network serverless WebRTC Offer/Reply Invite Code handshake.
  */
 @Composable
 fun ConnectPeerPane(
     discoveredPeers: List<DiscoveredPeer>,
     friends: List<FriendEntity>,
     isLocalActive: Boolean,
+    myPairCode: String,
+    myPairQrUri: String,
     inviteState: InviteSessionUiState,
+    onRegeneratePairCode: () -> Unit,
+    onPairWithCode: (String) -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onCreateRoom: () -> Unit,
+    onJoinRoom: (String) -> Unit,
     onSendFriendRequest: (DiscoveredPeer) -> Unit,
     onGenerateInvite: (CallType) -> Unit,
     onSubmitInviteCode: (String) -> Unit,
     onAcceptScannedOffer: () -> Unit,
     onDismissScannedOffer: () -> Unit,
     onResetInvite: () -> Unit,
-    onCopyFeedback: (String) -> Unit,
-    modifier: Modifier = Modifier
+    onCopyFeedback: (String) -> Unit
 ) {
-    var pastedCode by remember { mutableStateOf("") }
-    var showQrScanner by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
 
-    if (showQrScanner) {
-        QrScannerDialog(
-            onCodeScanned = { code ->
-                showQrScanner = false
-                pastedCode = code
-                onSubmitInviteCode(code)
+    var pairDeviceExpanded by remember { mutableStateOf(false) }
+    var roomExpanded by remember { mutableStateOf(false) }
+    var friendCodeInput by remember { mutableStateOf("") }
+    var roomCodeInput by remember { mutableStateOf("") }
+    var pastedInviteCode by remember { mutableStateOf("") }
+
+    // Accept/Reject confirmation for scanned WebRTC call offer
+    inviteState.pendingScannedOffer?.let { offer ->
+        AlertDialog(
+            onDismissRequest = onDismissScannedOffer,
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = { Text("Accept Encrypted Call?") },
+            text = {
+                Text(
+                    text = "${offer.username} invited you to a direct ${
+                        if (offer.callType == CallType.VIDEO) "Video" else "Voice"
+                    } call. Accepting adds ${offer.username} to your Friends list and generates a signed Reply Code.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             },
-            onDismiss = { showQrScanner = false }
+            confirmButton = {
+                Button(
+                    onClick = onAcceptScannedOffer,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.testTag("accept_invite_offer_button")
+                ) {
+                    Text(stringResource(R.string.action_accept))
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = onDismissScannedOffer,
+                    shape = RoundedCornerShape(50)
+                ) {
+                    Text(stringResource(R.string.action_reject))
+                }
+            }
         )
     }
 
     Box(
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentAlignment = Alignment.TopCenter
     ) {
         LazyColumn(
             modifier = Modifier
-                .widthIn(max = 640.dp)
+                .widthIn(max = 680.dp)
                 .fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Section 1: Create Zero-Server Invite
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = "START DIRECT SESSION",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.8.sp
-                        ),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "Connect across mobile data or different Wi-Fi with zero servers. Share your signed QR or Invite Code, then scan your friend's Reply Code.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = { onGenerateInvite(CallType.VIDEO) },
-                            enabled = !inviteState.isGenerating,
-                            shape = RoundedCornerShape(50),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("create_video_invite_button")
-                        ) {
-                            Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Video Invite")
-                        }
-                        FilledTonalButton(
-                            onClick = { onGenerateInvite(CallType.AUDIO) },
-                            enabled = !inviteState.isGenerating,
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("create_audio_invite_button")
-                        ) {
-                            Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Voice Invite")
-                        }
-                    }
-
-                    if (inviteState.isGenerating) {
+            // 1. Collapsible Pair Device Card (Collapsed by default, swipeable 5-Digit <-> QR)
+            item(key = "pair_device_card") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { pairDeviceExpanded = !pairDeviceExpanded }
+                                .padding(horizontal = 18.dp, vertical = 16.dp)
+                                .testTag("pair_device_toggle"),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(top = 4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Text(
-                                text = inviteState.statusNote ?: "Signing E2EE WebRTC invite…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            Icon(
+                                imageVector = Icons.Filled.QrCode2,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Pair Device",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                                Text(
+                                    text = "5-digit code • Swipeable QR • Mutual E2EE pairing",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = if (pairDeviceExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = if (pairDeviceExpanded) "Collapse" else "Expand",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
 
-                    inviteState.errorNote?.let { err ->
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-
-                    // Active Generated QR / Invite Code display
-                    val activeCode = inviteState.generatedAnswerCode ?: inviteState.generatedOfferCode
-                    val isReply = inviteState.generatedAnswerCode != null
-                    AnimatedVisibility(
-                        visible = activeCode != null,
-                        enter = fadeIn() + expandVertically()
-                    ) {
-                        if (activeCode != null) {
-                            val qrBitmap: Bitmap? = remember(activeCode) {
-                                InviteCodeCodec.generateQrBitmap(activeCode, 640)
-                            }
+                        AnimatedVisibility(visible = pairDeviceExpanded) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                Text(
-                                    text = if (isReply) "Send this Reply QR / Code back to connect" else "Have your friend scan or paste this Invite",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                if (qrBitmap != null) {
+                                HairlineDivider(startIndent = 0.dp)
+
+                                // Swipeable 2-page card: Page 0 = 5-Digit Code, Page 1 = Signed QR Code
+                                val pairPagerState = rememberPagerState(pageCount = { 2 })
+                                HorizontalPager(
+                                    state = pairPagerState,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { page ->
                                     Surface(
-                                        color = Color.White,
-                                        shape = RoundedCornerShape(20.dp),
-                                        modifier = Modifier.size(220.dp)
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(18.dp),
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Image(
-                                            bitmap = qrBitmap.asImageBitmap(),
-                                            contentDescription = "OurCall signed QR code",
+                                        if (page == 0) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(18.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = "YOUR 5-DIGIT PAIR CODE",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = myPairCode,
+                                                    style = MaterialTheme.typography.displaySmall.copy(
+                                                        fontFamily = MonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = 6.sp
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    FilledTonalButton(
+                                                        onClick = {
+                                                            clipboard.setText(AnnotatedString(myPairCode))
+                                                            onCopyFeedback("Pair code $myPairCode copied")
+                                                        },
+                                                        shape = RoundedCornerShape(50)
+                                                    ) {
+                                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(5.dp))
+                                                        Text("Copy")
+                                                    }
+                                                    FilledTonalButton(
+                                                        onClick = onRegeneratePairCode,
+                                                        shape = RoundedCornerShape(50)
+                                                    ) {
+                                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(5.dp))
+                                                        Text("New")
+                                                    }
+                                                    FilledTonalButton(
+                                                        onClick = {
+                                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                                type = "text/plain"
+                                                                putExtra(Intent.EXTRA_TEXT, "Pair with me on OurCall: $myPairCode\n$myPairQrUri")
+                                                            }
+                                                            context.startActivity(Intent.createChooser(shareIntent, "Share OurCall Pair Code"))
+                                                        },
+                                                        shape = RoundedCornerShape(50)
+                                                    ) {
+                                                        Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(5.dp))
+                                                        Text("Share")
+                                                    }
+                                                }
+                                                Text(
+                                                    text = "Swipe left for QR code →",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        } else {
+                                            val qrBitmap = remember(myPairQrUri) {
+                                                if (myPairQrUri.isNotBlank()) InviteCodeCodec.generateQrBitmap(myPairQrUri, 440) else null
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(18.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = "YOUR SIGNED PAIRING QR",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                if (qrBitmap != null) {
+                                                    Surface(color = Color.White, shape = RoundedCornerShape(14.dp)) {
+                                                        Image(
+                                                            bitmap = qrBitmap.asImageBitmap(),
+                                                            contentDescription = "Signed OurCall pairing QR",
+                                                            modifier = Modifier
+                                                                .size(196.dp)
+                                                                .padding(8.dp)
+                                                        )
+                                                    }
+                                                }
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                            type = "text/plain"
+                                                            putExtra(Intent.EXTRA_TEXT, myPairQrUri)
+                                                        }
+                                                        context.startActivity(Intent.createChooser(shareIntent, "Share Pairing QR URI"))
+                                                    },
+                                                    shape = RoundedCornerShape(50)
+                                                ) {
+                                                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("Share QR Link")
+                                                }
+                                                Text(
+                                                    text = "← Swipe right for 5-digit code",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Page dots
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    repeat(2) { i ->
+                                        Box(
                                             modifier = Modifier
-                                                .fillMaxSize()
-                                                .padding(14.dp)
+                                                .padding(horizontal = 4.dp)
+                                                .size(if (pairPagerState.currentPage == i) 8.dp else 6.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (pairPagerState.currentPage == i) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                                )
                                         )
                                     }
                                 }
+
+                                // Enter friend's 5-digit code or scan QR
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Button(
-                                        onClick = {
-                                            copyToClipboard(context, activeCode)
-                                            onCopyFeedback(
-                                                if (isReply) "Reply Code copied" else "Invite Code copied"
-                                            )
-                                        },
-                                        shape = RoundedCornerShape(50),
+                                    OutlinedTextField(
+                                        value = friendCodeInput,
+                                        onValueChange = { friendCodeInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                                        placeholder = { Text("Enter 5-digit code") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(46.dp)
-                                            .testTag("copy_invite_code_button")
+                                            .testTag("pair_five_digit_input")
+                                    )
+                                    Button(
+                                        onClick = {
+                                            if (friendCodeInput.length == 5) {
+                                                onPairWithCode(friendCodeInput)
+                                                friendCodeInput = ""
+                                            }
+                                        },
+                                        enabled = friendCodeInput.length == 5,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.height(54.dp)
                                     ) {
-                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(if (isReply) "Copy Reply" else "Copy Invite")
+                                        Text("Pair")
                                     }
-                                    OutlinedButton(
-                                        onClick = onResetInvite,
-                                        shape = RoundedCornerShape(50),
-                                        modifier = Modifier.height(46.dp)
+                                    IconButton(
+                                        onClick = onOpenQrScanner,
+                                        modifier = Modifier
+                                            .size(54.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer)
                                     ) {
-                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
-                                        Spacer(Modifier.width(4.dp))
+                                        Icon(
+                                            imageVector = Icons.Filled.QrCodeScanner,
+                                            contentDescription = "Scan QR",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Collapsible Join or Create Room Card (Collapsed by default)
+            item(key = "room_card") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { roomExpanded = !roomExpanded }
+                                .padding(horizontal = 18.dp, vertical = 16.dp)
+                                .testTag("room_lobby_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MeetingRoom,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Join or Create Room",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                                Text(
+                                    text = "Multi-participant local lobby for 1-click Voice or Video",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = if (roomExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = if (roomExpanded) "Collapse" else "Expand",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        AnimatedVisibility(visible = roomExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                HairlineDivider(startIndent = 0.dp)
+                                Button(
+                                    onClick = onCreateRoom,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("create_room_button")
+                                ) {
+                                    Icon(Icons.Filled.MeetingRoom, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Create New Room Lobby")
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = roomCodeInput,
+                                        onValueChange = { roomCodeInput = it.filter { ch -> ch.isDigit() }.take(6) },
+                                        placeholder = { Text("Enter Room Code") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilledTonalButton(
+                                        onClick = {
+                                            onJoinRoom(roomCodeInput)
+                                            roomCodeInput = ""
+                                        },
+                                        enabled = roomCodeInput.length >= 4,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier.height(54.dp)
+                                    ) {
+                                        Text("Join")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Direct Cross-Network Serverless WebRTC Call Invite
+            item(key = "direct_call_invite_section") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "DIRECT CROSS-NETWORK CALL",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Start a zero-server WebRTC call across different networks with signed QR / Invite codes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { onGenerateInvite(CallType.VIDEO) },
+                                enabled = !inviteState.isGenerating,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("create_video_invite_button")
+                            ) {
+                                Icon(Icons.Filled.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Video Invite")
+                            }
+                            FilledTonalButton(
+                                onClick = { onGenerateInvite(CallType.AUDIO) },
+                                enabled = !inviteState.isGenerating,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("create_audio_invite_button")
+                            ) {
+                                Icon(Icons.Filled.Call, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Voice Invite")
+                            }
+                        }
+
+                        if (inviteState.isGenerating) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text(
+                                    text = "Gathering P2P routes & signing keys…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        val activeCode = inviteState.generatedAnswerCode ?: inviteState.generatedOfferCode
+                        if (!activeCode.isNullOrBlank()) {
+                            val isReply = inviteState.generatedAnswerCode != null
+                            val qrBitmap = remember(activeCode) { InviteCodeCodec.generateQrBitmap(activeCode, 460) }
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = if (isReply) "Show or send this Reply Code back" else "Share Invite QR, then scan their Reply",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    textAlign = TextAlign.Center
+                                )
+                                if (qrBitmap != null) {
+                                    Surface(color = Color.White, shape = RoundedCornerShape(14.dp)) {
+                                        Image(
+                                            bitmap = qrBitmap.asImageBitmap(),
+                                            contentDescription = "Encrypted invite QR",
+                                            modifier = Modifier
+                                                .size(200.dp)
+                                                .padding(8.dp)
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            clipboard.setText(AnnotatedString(activeCode))
+                                            onCopyFeedback("Signed code copied")
+                                        },
+                                        shape = RoundedCornerShape(50)
+                                    ) {
+                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Copy Code")
+                                    }
+                                    TextButton(onClick = onResetInvite) {
                                         Text("Reset")
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            }
 
-            // Pending Verified Offer Banner
-            inviteState.pendingScannedOffer?.let { offer ->
-                item {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        OutlinedTextField(
+                            value = pastedInviteCode,
+                            onValueChange = { pastedInviteCode = it },
+                            placeholder = { Text("Paste PC1:… or ourcall://pair?d=…") },
+                            minLines = 2,
+                            maxLines = 3,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("paste_invite_code_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            OutlinedButton(
+                                onClick = onOpenQrScanner,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("scan_qr_button")
                             ) {
-                                Icon(
-                                    Icons.Filled.VerifiedUser,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = "Verified Invite from ${offer.username}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                                Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Scan QR")
                             }
-                            Text(
-                                text = "${offer.callType.name} Call • Key ${CryptoManager.computeShortFingerprint(offer.publicKeyBase64)}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = MonoFontFamily
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            Button(
+                                onClick = {
+                                    if (pastedInviteCode.isNotBlank()) {
+                                        onSubmitInviteCode(pastedInviteCode)
+                                        pastedInviteCode = ""
+                                    }
+                                },
+                                enabled = pastedInviteCode.isNotBlank(),
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("connect_invite_code_button")
                             ) {
-                                Button(
-                                    onClick = onAcceptScannedOffer,
-                                    shape = RoundedCornerShape(50),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("accept_invite_offer_button")
-                                ) {
-                                    Text("Accept & Create Reply")
-                                }
-                                TextButton(onClick = onDismissScannedOffer) {
-                                    Text("Decline")
-                                }
+                                Text("Connect")
                             }
                         }
-                    }
-                }
-            }
 
-            item {
-                HairlineDivider(startIndent = 0.dp)
-            }
-
-            // Section 2: Join / Complete Handshake
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = "SCAN OR PASTE FRIEND'S CODE",
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.8.sp
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = { showQrScanner = true },
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("scan_qr_button")
-                        ) {
-                            Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Scan QR")
+                        inviteState.statusNote?.let {
+                            Text(text = it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                         }
-                        FilledTonalButton(
-                            onClick = {
-                                val clip = readClipboard(context)
-                                if (!clip.isNullOrBlank()) {
-                                    pastedCode = clip
-                                    onSubmitInviteCode(clip)
-                                } else {
-                                    onCopyFeedback("Clipboard is empty")
-                                }
-                            },
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("paste_code_button")
-                        ) {
-                            Icon(Icons.Filled.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Paste Code")
+                        inviteState.errorNote?.let {
+                            Text(text = it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         }
-                    }
-
-                    TextField(
-                        value = pastedCode,
-                        onValueChange = { pastedCode = it },
-                        placeholder = { Text("Paste PC1:… invite or reply code") },
-                        maxLines = 3,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("manual_invite_code_input")
-                    )
-
-                    FilledTonalButton(
-                        onClick = { onSubmitInviteCode(pastedCode) },
-                        enabled = pastedCode.isNotBlank(),
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("verify_code_button")
-                    ) {
-                        Text("Verify Signature & Connect")
                     }
                 }
             }
         }
     }
-}
-
-private fun copyToClipboard(context: Context, text: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText("OurCall Invite", text))
-}
-
-private fun readClipboard(context: Context): String? {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
-    return cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
 }

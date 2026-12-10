@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,17 +23,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.ScreenshotMonitor
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SyncLock
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -42,9 +47,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -52,20 +59,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.crypto.CryptoManager
+import com.example.data.local.FpsOption
 import com.example.data.local.LocalProfileEntity
+import com.example.data.local.ResolutionOption
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
-import com.example.data.local.VideoQualityPreset
+import com.example.ui.components.CustomAppStatusRow
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.OurCallAvatar
 import com.example.ui.theme.MonoFontFamily
+import com.example.webrtc.CameraCapabilityHelper
 import kotlin.math.roundToInt
 
 /**
- * Clean native Signal/WhatsApp flat Settings list with subtle hairline dividers
- * and live hardware refresh-rate indicator.
+ * Clean native Signal/WhatsApp Settings with CustomAppStatusRow, non-wrapping FlowRow
+ * Resolution & FPS chips for Camera and Screen Share defaults, Adaptive Bitrate,
+ * Private Chat Media storage default, Privacy Shield, Discovery, and display Hz readout.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     profile: LocalProfileEntity?,
@@ -76,37 +87,49 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onPublicDiscoverableChanged: (Boolean) -> Unit,
     onSecureScreenChanged: (Boolean) -> Unit,
+    onSaveChatMediaToGalleryChanged: (Boolean) -> Unit,
     onNoiseSuppressionChanged: (Boolean) -> Unit,
-    onVideoQualityChanged: (VideoQualityPreset) -> Unit,
+    onCameraResolutionChanged: (ResolutionOption) -> Unit,
+    onCameraFpsChanged: (FpsOption) -> Unit,
+    onScreenShareResolutionChanged: (ResolutionOption) -> Unit,
+    onScreenShareFpsChanged: (FpsOption) -> Unit,
+    onAdaptiveBitrateChanged: (Boolean) -> Unit,
     onThemeModeChanged: (ThemeMode) -> Unit,
     onTriggerRecoveryScan: () -> Unit
 ) {
+    val context = LocalContext.current
+    val deviceCaps = remember(context) { CameraCapabilityHelper.queryDeviceCapabilities(context) }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.navigationBars,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                ),
-                title = {
-                    Text(
-                        text = stringResource(R.string.settings_title),
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                },
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("settings_back_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Navigate back"
+            Column {
+                CustomAppStatusRow()
+                TopAppBar(
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    ),
+                    title = {
+                        Text(
+                            text = stringResource(R.string.settings_title),
+                            style = MaterialTheme.typography.titleLarge
                         )
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("settings_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Navigate back"
+                            )
+                        }
                     }
-                }
-            )
+                )
+            }
         }
     ) { innerPadding ->
         Box(
@@ -119,14 +142,14 @@ fun SettingsScreen(
                 modifier = Modifier
                     .widthIn(max = 680.dp)
                     .fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 32.dp)
+                contentPadding = PaddingValues(bottom = 36.dp)
             ) {
-                // Identity Header Block (flat, clean)
+                // Identity & Hardware Capabilities Header
                 item {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Row(
@@ -144,7 +167,7 @@ fun SettingsScreen(
                                     style = MaterialTheme.typography.titleLarge
                                 )
                                 Text(
-                                    text = "$friendsCount friends • $callsCount calls stored on this device",
+                                    text = "$friendsCount friends • $callsCount calls stored locally",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -175,7 +198,7 @@ fun SettingsScreen(
                             ) {
                                 Icon(Icons.Filled.SyncLock, contentDescription = null, modifier = Modifier.size(17.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.settings_recovery_button))
+                                Text(stringResource(R.string.settings_recovery_button), maxLines = 1)
                             }
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -193,7 +216,7 @@ fun SettingsScreen(
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
-                                        text = "${maxRefreshRateHz.roundToInt()}Hz",
+                                        text = "${maxRefreshRateHz.roundToInt()}Hz • ${deviceCaps.summaryLabel}",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = MonoFontFamily,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -205,7 +228,103 @@ fun SettingsScreen(
                     FullHairline()
                 }
 
-                // Section: Privacy & Security
+                // Section: Camera Quality Defaults
+                item {
+                    SectionLabel("CAMERA CALL DEFAULTS")
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ResolutionOption.entries.forEach { option ->
+                                QualityFilterChip(
+                                    label = option.label,
+                                    selected = settings.cameraResolution == option,
+                                    onClick = { onCameraResolutionChanged(option) }
+                                )
+                            }
+                        }
+                        Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FpsOption.entries.forEach { option ->
+                                QualityFilterChip(
+                                    label = option.label,
+                                    selected = settings.cameraFps == option,
+                                    onClick = { onCameraFpsChanged(option) }
+                                )
+                            }
+                        }
+                    }
+                    FullHairline()
+                }
+
+                // Section: Screen Share Quality Defaults
+                item {
+                    SectionLabel("SCREEN SHARE DEFAULTS")
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ResolutionOption.entries.forEach { option ->
+                                QualityFilterChip(
+                                    label = option.label,
+                                    selected = settings.screenShareResolution == option,
+                                    onClick = { onScreenShareResolutionChanged(option) }
+                                )
+                            }
+                        }
+                        Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FpsOption.entries.forEach { option ->
+                                QualityFilterChip(
+                                    label = option.label,
+                                    selected = settings.screenShareFps == option,
+                                    onClick = { onScreenShareFpsChanged(option) }
+                                )
+                            }
+                        }
+                    }
+                    HairlineDivider(startIndent = 58.dp)
+                    FlatSwitchRow(
+                        icon = Icons.Filled.HighQuality,
+                        title = "Adaptive High Bitrate",
+                        subtitle = "Dynamically protects crisp resolution over Wi-Fi and cellular.",
+                        checked = settings.adaptiveBitrateEnabled,
+                        testTag = "adaptive_bitrate_switch",
+                        onCheckedChange = onAdaptiveBitrateChanged
+                    )
+                    HairlineDivider(startIndent = 58.dp)
+                    FlatSwitchRow(
+                        icon = Icons.Filled.Mic,
+                        title = stringResource(R.string.settings_noise_title),
+                        subtitle = stringResource(R.string.settings_noise_desc),
+                        checked = settings.noiseSuppressionEnabled,
+                        testTag = "noise_suppression_switch",
+                        onCheckedChange = onNoiseSuppressionChanged
+                    )
+                    FullHairline()
+                }
+
+                // Section: Privacy, Discovery & Chat Media Storage
                 item {
                     SectionLabel(stringResource(R.string.settings_privacy_section))
                     FlatSwitchRow(
@@ -225,46 +344,14 @@ fun SettingsScreen(
                         testTag = "secure_screen_switch",
                         onCheckedChange = onSecureScreenChanged
                     )
-                    FullHairline()
-                }
-
-                // Section: Call Quality & Audio
-                item {
-                    SectionLabel(stringResource(R.string.settings_media_section))
-                    VideoQualityPreset.entries.forEachIndexed { idx, preset ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onVideoQualityChanged(preset) }
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = settings.videoQualityPreset == preset,
-                                onClick = { onVideoQualityChanged(preset) }
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(preset.label, style = MaterialTheme.typography.titleSmall)
-                                Text(
-                                    preset.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        if (idx < VideoQualityPreset.entries.lastIndex) {
-                            HairlineDivider(startIndent = 58.dp)
-                        }
-                    }
                     HairlineDivider(startIndent = 58.dp)
                     FlatSwitchRow(
-                        icon = Icons.Filled.Mic,
-                        title = stringResource(R.string.settings_noise_title),
-                        subtitle = stringResource(R.string.settings_noise_desc),
-                        checked = settings.noiseSuppressionEnabled,
-                        testTag = "noise_suppression_switch",
-                        onCheckedChange = onNoiseSuppressionChanged
+                        icon = Icons.Filled.PhotoLibrary,
+                        title = "Save Chat Media to Gallery",
+                        subtitle = "Off by default: received photos & videos stay strictly private inside OurCall.",
+                        checked = settings.saveChatMediaToGallery,
+                        testTag = "save_chat_media_switch",
+                        onCheckedChange = onSaveChatMediaToGalleryChanged
                     )
                     FullHairline()
                 }
@@ -291,6 +378,30 @@ fun SettingsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun QualityFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(
+                text = label,
+                maxLines = 1,
+                softWrap = false,
+                style = MaterialTheme.typography.labelMedium
+            )
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+            selectedLabelColor = MaterialTheme.colorScheme.primary
+        )
+    )
 }
 
 @Composable

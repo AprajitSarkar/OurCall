@@ -26,6 +26,7 @@ object CallNotificationManager {
 
     const val CHANNEL_INCOMING = "ourcall_incoming_channel"
     const val CHANNEL_ONGOING = "ourcall_ongoing_live_channel"
+    const val CHANNEL_CHAT = "ourcall_chat_channel"
 
     const val NOTIFICATION_ID_INCOMING = 4101
     const val NOTIFICATION_ID_ONGOING = 4102
@@ -36,6 +37,7 @@ object CallNotificationManager {
     const val ACTION_TOGGLE_SPEAKER = "com.example.pulsecall.ACTION_TOGGLE_SPEAKER"
     const val ACTION_END_CALL = "com.example.pulsecall.ACTION_END_CALL"
     const val EXTRA_OPEN_CALL = "extra_open_call"
+    const val EXTRA_CHAT_PEER_ID = "extra_chat_peer_id"
 
     private const val CALL_ACCENT_EMERALD = 0xFF00C896.toInt()
 
@@ -75,8 +77,19 @@ object CallNotificationManager {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
 
+        val chatChannel = NotificationChannel(
+            CHANNEL_CHAT,
+            "OurCall Messages",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Encrypted peer-to-peer chat messages"
+            enableVibration(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
+
         manager.createNotificationChannel(incomingChannel)
         manager.createNotificationChannel(ongoingChannel)
+        manager.createNotificationChannel(chatChannel)
     }
 
     fun buildIncomingCallNotification(
@@ -230,6 +243,47 @@ object CallNotificationManager {
     fun cancelOngoingNotification(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.cancel(NOTIFICATION_ID_ONGOING)
+    }
+
+    fun showChatMessageNotification(
+        context: Context,
+        peerDeviceId: String,
+        peerUsername: String,
+        previewText: String
+    ) {
+        ensureChannels(context)
+        val notifId = 5000 + (peerDeviceId.hashCode() and 0x0FFF)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CHAT_PEER_ID, peerDeviceId)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notifId,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_CHAT)
+            .setSmallIcon(android.R.drawable.sym_action_chat)
+            .setContentTitle(peerUsername)
+            .setContentText(previewText)
+            .setColor(CALL_ACCENT_EMERALD)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        try {
+            manager.notify(notifId, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    fun cancelChatNotification(context: Context, peerDeviceId: String) {
+        val notifId = 5000 + (peerDeviceId.hashCode() and 0x0FFF)
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(notifId)
     }
 
     private fun openCallPendingIntent(context: Context, requestCode: Int): PendingIntent {

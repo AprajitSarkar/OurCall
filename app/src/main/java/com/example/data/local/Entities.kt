@@ -1,6 +1,7 @@
 package com.example.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 enum class CallType {
@@ -17,6 +18,23 @@ enum class CallStatus {
     COMPLETED,
     MISSED,
     DECLINED
+}
+
+enum class ChatMessageType {
+    TEXT,
+    IMAGE,
+    VIDEO,
+    AUDIO,
+    VOICE_NOTE,
+    FILE,
+    CALL_LOG
+}
+
+enum class ChatDeliveryStatus {
+    SENDING,
+    SENT,
+    DELIVERED,
+    FAILED
 }
 
 /**
@@ -45,7 +63,8 @@ data class FriendEntity(
     val lastHostAddress: String? = null,
     val lastPort: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
-    val lastSeenAt: Long = System.currentTimeMillis()
+    val lastSeenAt: Long = System.currentTimeMillis(),
+    val isFavorite: Boolean = false
 )
 
 /**
@@ -61,4 +80,38 @@ data class CallRecordEntity(
     val status: String, // CallStatus.name
     val startedAt: Long,
     val durationSeconds: Long = 0L
+)
+
+/**
+ * Peer-to-peer chat messages, voice notes, media transfers, View-Once items, and inline call logs
+ * stored strictly on-device in private storage.
+ */
+@Entity(
+    tableName = "chat_messages",
+    indices = [Index(value = ["peerDeviceId", "createdAt"])]
+)
+data class ChatMessageEntity(
+    @PrimaryKey val messageId: String,
+    val peerDeviceId: String,
+    val senderDeviceId: String,
+    val isOutgoing: Boolean,
+    val messageType: String, // ChatMessageType.name
+    val textContent: String = "",
+    val mediaPath: String? = null,
+    val mediaMime: String? = null,
+    val fileName: String? = null,
+    val fileSizeBytes: Long = 0L,
+    val durationSeconds: Long = 0L,
+    val isViewOnce: Boolean = false,
+    val isViewed: Boolean = false,
+    val deliveryStatus: String = ChatDeliveryStatus.SENT.name,
+    val isUnread: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val callType: String? = null,
+    val callEndAt: Long = 0L
+)
+
+data class PeerUnreadCount(
+    val peerDeviceId: String,
+    val unreadCount: Int
 )

@@ -9,6 +9,7 @@ data class DiscoveredPeer(
     val hostAddress: String,
     val port: Int,
     val publicDiscoverable: Boolean,
+    val pairCode: String = "",
     val lastSeenAt: Long = System.currentTimeMillis()
 )
 
@@ -21,19 +22,47 @@ data class IncomingFriendRequest(
     val receivedAt: Long = System.currentTimeMillis()
 )
 
+data class RoomParticipant(
+    val deviceId: String,
+    val username: String,
+    val publicKeyBase64: String,
+    val hostAddress: String,
+    val port: Int,
+    val joinedAt: Long = System.currentTimeMillis()
+)
+
+data class ActiveRoomLobby(
+    val roomCode: String,
+    val hostDeviceId: String,
+    val hostUsername: String,
+    val participants: List<RoomParticipant> = emptyList()
+)
+
 enum class SignalType {
     HELLO,
     HELLO_ACK,
     FRIEND_REQUEST,
     FRIEND_ACCEPT,
     FRIEND_REJECT,
+    PAIR_HANDSHAKE,
+    PAIR_HANDSHAKE_ACK,
     RECOVERY_PROBE,
     RECOVERY_BUNDLE,
     CALL_OFFER,
     CALL_ANSWER,
     CALL_ICE,
     CALL_REJECT,
-    CALL_END
+    CALL_END,
+    ROOM_JOIN,
+    ROOM_ROSTER,
+    ROOM_LEAVE,
+    TYPING_STATUS,
+    CHAT_TEXT,
+    CHAT_DELIVERED,
+    CHAT_MEDIA_START,
+    CHAT_MEDIA_CHUNK,
+    CHAT_MEDIA_END,
+    CHAT_MEDIA_CANCEL
 }
 
 enum class InviteKind {

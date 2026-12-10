@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -26,12 +27,34 @@ enum class VideoQualityPreset(val label: String, val description: String) {
     DATA_SAVER("Data Saver", "720p at 30fps for low bandwidth")
 }
 
+enum class ResolutionOption(val label: String, val width: Int, val height: Int, val maxBitrateBps: Int) {
+    AUTO("Auto", 1920, 1080, 6_000_000),
+    P480("480p", 854, 480, 1_500_000),
+    P720("720p", 1280, 720, 3_000_000),
+    P1080("1080p", 1920, 1080, 6_500_000),
+    P1440("1440p", 2560, 1440, 10_000_000),
+    UHD_4K("4K", 3840, 2160, 16_000_000),
+    DEVICE_MAX("Device Max", 3840, 2160, 18_000_000)
+}
+
+enum class FpsOption(val label: String, val fps: Int) {
+    FPS_30("30 FPS", 30),
+    FPS_60("60 FPS", 60),
+    FPS_120("120 FPS", 120)
+}
+
 data class UserSettings(
     val publicDiscoverable: Boolean = true,
     val secureScreenEnabled: Boolean = true,
     val noiseSuppressionEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.DARK,
-    val videoQualityPreset: VideoQualityPreset = VideoQualityPreset.AUTO_MAX
+    val videoQualityPreset: VideoQualityPreset = VideoQualityPreset.AUTO_MAX,
+    val cameraResolution: ResolutionOption = ResolutionOption.AUTO,
+    val cameraFps: FpsOption = FpsOption.FPS_60,
+    val screenShareResolution: ResolutionOption = ResolutionOption.P1080,
+    val screenShareFps: FpsOption = FpsOption.FPS_60,
+    val adaptiveBitrateEnabled: Boolean = true,
+    val saveChatMediaToGallery: Boolean = false
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -42,6 +65,12 @@ class SettingsDataStore(private val context: Context) {
         val NOISE_SUPPRESSION = booleanPreferencesKey("noise_suppression")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val VIDEO_QUALITY = stringPreferencesKey("video_quality")
+        val CAMERA_RESOLUTION = stringPreferencesKey("camera_resolution")
+        val CAMERA_FPS = intPreferencesKey("camera_fps")
+        val SCREEN_SHARE_RESOLUTION = stringPreferencesKey("screen_share_resolution")
+        val SCREEN_SHARE_FPS = intPreferencesKey("screen_share_fps")
+        val ADAPTIVE_BITRATE = booleanPreferencesKey("adaptive_bitrate")
+        val SAVE_CHAT_MEDIA_TO_GALLERY = booleanPreferencesKey("save_chat_media_to_gallery")
     }
 
     val settingsFlow: Flow<UserSettings> = context.pulseSettingsDataStore.data.map { prefs ->
@@ -54,7 +83,21 @@ class SettingsDataStore(private val context: Context) {
             } ?: ThemeMode.DARK,
             videoQualityPreset = prefs[Keys.VIDEO_QUALITY]?.let { raw ->
                 VideoQualityPreset.entries.firstOrNull { it.name == raw }
-            } ?: VideoQualityPreset.AUTO_MAX
+            } ?: VideoQualityPreset.AUTO_MAX,
+            cameraResolution = prefs[Keys.CAMERA_RESOLUTION]?.let { raw ->
+                ResolutionOption.entries.firstOrNull { it.name == raw }
+            } ?: ResolutionOption.AUTO,
+            cameraFps = prefs[Keys.CAMERA_FPS]?.let { fps ->
+                FpsOption.entries.firstOrNull { it.fps == fps }
+            } ?: FpsOption.FPS_60,
+            screenShareResolution = prefs[Keys.SCREEN_SHARE_RESOLUTION]?.let { raw ->
+                ResolutionOption.entries.firstOrNull { it.name == raw }
+            } ?: ResolutionOption.P1080,
+            screenShareFps = prefs[Keys.SCREEN_SHARE_FPS]?.let { fps ->
+                FpsOption.entries.firstOrNull { it.fps == fps }
+            } ?: FpsOption.FPS_60,
+            adaptiveBitrateEnabled = prefs[Keys.ADAPTIVE_BITRATE] ?: true,
+            saveChatMediaToGallery = prefs[Keys.SAVE_CHAT_MEDIA_TO_GALLERY] ?: false
         )
     }
 
@@ -76,5 +119,29 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setVideoQualityPreset(preset: VideoQualityPreset) {
         context.pulseSettingsDataStore.edit { it[Keys.VIDEO_QUALITY] = preset.name }
+    }
+
+    suspend fun setCameraResolution(option: ResolutionOption) {
+        context.pulseSettingsDataStore.edit { it[Keys.CAMERA_RESOLUTION] = option.name }
+    }
+
+    suspend fun setCameraFps(option: FpsOption) {
+        context.pulseSettingsDataStore.edit { it[Keys.CAMERA_FPS] = option.fps }
+    }
+
+    suspend fun setScreenShareResolution(option: ResolutionOption) {
+        context.pulseSettingsDataStore.edit { it[Keys.SCREEN_SHARE_RESOLUTION] = option.name }
+    }
+
+    suspend fun setScreenShareFps(option: FpsOption) {
+        context.pulseSettingsDataStore.edit { it[Keys.SCREEN_SHARE_FPS] = option.fps }
+    }
+
+    suspend fun setAdaptiveBitrateEnabled(enabled: Boolean) {
+        context.pulseSettingsDataStore.edit { it[Keys.ADAPTIVE_BITRATE] = enabled }
+    }
+
+    suspend fun setSaveChatMediaToGallery(enabled: Boolean) {
+        context.pulseSettingsDataStore.edit { it[Keys.SAVE_CHAT_MEDIA_TO_GALLERY] = enabled }
     }
 }

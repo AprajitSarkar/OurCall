@@ -1,12 +1,22 @@
 package com.example.call
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.util.Base64
+import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
 import com.example.data.PulseCallRepository
 import com.example.data.local.CallDirection
 import com.example.data.local.CallStatus
 import com.example.data.local.CallType
+import com.example.data.local.FpsOption
 import com.example.data.local.FriendEntity
+import com.example.data.local.ResolutionOption
 import com.example.p2p.IncomingLanCallOffer
 import com.example.p2p.InviteCodeCodec
 import com.example.p2p.InviteKind
@@ -27,12 +37,17 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.webrtc.EglBase
 import org.webrtc.PeerConnection
 import org.webrtc.VideoSink
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class CallPhase {
     IDLE,
@@ -41,6 +56,53 @@ enum class CallPhase {
     CONNECTING,
     CONNECTED,
     ENDED
+}
+
+enum class InCallMediaKind(val label: String) {
+    IMAGE("Image"),
+    VIDEO("Video"),
+    AUDIO("Audio"),
+    FILE("File")
+}
+
+data class PeerTelemetry(
+    val networkType: String = "Direct P2P",
+    val batteryPercent: Int = -1,
+    val isCharging: Boolean = false,
+    val isInPipMode: Boolean = false,
+    val isCameraEnabled: Boolean = true,
+    val isScreenSharing: Boolean = false
+)
+
+data class InCallPopupMedia(
+    val transferId: String,
+    val kind: InCallMediaKind,
+    val filePath: String,
+    val fileName: String,
+    val mimeType: String,
+    val isViewOnce: Boolean,
+    val senderUsername: String
+)
+
+data class PendingFileOffer(
+    val transferId: String,
+    val fileName: String,
+    val mimeType: String,
+    val totalBytes: Long,
+    val senderUsername: String
+)
+
+data class ActiveInCallTransfer(
+    val transferId: String,
+    val fileName: String,
+    val kind: InCallMediaKind,
+    val transferredBytes: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long,
+    val isOutgoing: Boolean
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
 data class ActiveCallUiState(
@@ -55,21 +117,49 @@ data class ActiveCallUiState(
     val isMuted: Boolean = false,
     val isVideoEnabled: Boolean = true,
     val isFrontCamera: Boolean = true,
+    val isLocalScreenSharing: Boolean = false,
+    val isSystemAudioActive: Boolean = false,
+    val isPrivacyShieldActive: Boolean = false,
     val hasRemoteVideo: Boolean = false,
     val elapsedSeconds: Long = 0L,
     val connectedAtMillis: Long? = null,
+    val activeResolution: ResolutionOption = ResolutionOption.AUTO,
+    val activeFps: FpsOption = FpsOption.FPS_60,
     val telemetry: VideoTelemetry = VideoTelemetry(),
+    val peerTelemetry: PeerTelemetry = PeerTelemetry(),
     val audioRoute: AudioRouteState = AudioRouteState(),
     val isServerlessQrSession: Boolean = false,
     val generatedOfferCode: String? = null,
     val generatedAnswerCode: String? = null,
+    val endReasonMessage: String? = null,
+    val inCallPopupMedia: InCallPopupMedia? = null,
+    val pendingFileOffer: PendingFileOffer? = null,
+    val activeInCallTransfer: ActiveInCallTransfer? = null,
     val errorMessage: String? = null
+)
+
+private data class IncomingInCallBuffer(
+    val transferId: String,
+    val kind: InCallMediaKind,
+    val fileName: String,
+    val mimeType: String,
+    val totalBytes: Long,
+    val isViewOnce: Boolean,
+    val startedAt: Long,
+    val output: ByteArrayOutputStream = ByteArrayOutputStream()
+)
+
+private data class OutgoingPendingFile(
+    val transferId: String,
+    val file: File,
+    val fileName: String,
+    val mimeType: String
 )
 
 /**
  * Coordinates WebRTC media, local LAN signaling, serverless QR/Invite handshakes,
- * multi-device audio routing, ongoing call notifications, and encrypted DataChannel
- * peer-to-peer call history & recovery sync.
+ * multi-device audio routing, high-FPS screen sharing + system audio, remote camera control,
+ * peer telemetry, in-call 4-option media/file sharing, and crash-safe call teardown.
  */
 class CallSessionCoordinator(
     private val context: Context,
@@ -77,6 +167,7 @@ class CallSessionCoordinator(
     private val localSignaling: LocalNetworkSignaling
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val sessionGeneration = AtomicInteger(0)
 
     val webRtcEngine = WebRtcCallEngine(context)
     val audioRouteManager = AudioRouteManager(context)
@@ -84,7 +175,7 @@ class CallSessionCoordinator(
     private val _callState = MutableStateFlow(ActiveCallUiState())
     val callState: StateFlow<ActiveCallUiState> = _callState.asStateFlow()
 
-    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 24)
     val events: SharedFlow<String> = _events.asSharedFlow()
 
     private var pendingIncomingOffer: IncomingLanCallOffer? = null
@@ -92,7 +183,13 @@ class CallSessionCoordinator(
     private var activeRemotePort: Int = 0
     private var callStartedAtMillis: Long = 0L
     private var timerJob: Job? = null
+    private var telemetryJob: Job? = null
+    private var outgoingTransferJob: Job? = null
     private var hasSyncedRecoveryOverDc = false
+    private var localInPipMode = false
+
+    private val incomingInCallBuffers = ConcurrentHashMap<String, IncomingInCallBuffer>()
+    private val outgoingPendingFiles = ConcurrentHashMap<String, OutgoingPendingFile>()
 
     val eglBase: EglBase
         get() = webRtcEngine.eglBase
@@ -102,19 +199,28 @@ class CallSessionCoordinator(
     }
 
     private fun observeSignalingAndEngine() {
-        // Incoming LAN call offers from verified friends
+        // Incoming LAN call offers
         scope.launch {
             localSignaling.incomingCallOffers.collect { offer ->
-                if (_callState.value.phase != CallPhase.IDLE) {
-                    localSignaling.sendCallEnd(offer.callerHost, offer.callerPort, offer.callId, rejected = true)
+                val curPhase = _callState.value.phase
+                if (curPhase != CallPhase.IDLE && curPhase != CallPhase.ENDED) {
+                    localSignaling.sendCallEnd(
+                        host = offer.callerHost,
+                        port = offer.callerPort,
+                        callId = offer.callId,
+                        rejected = true,
+                        busy = true
+                    )
                     return@collect
                 }
+                sessionGeneration.incrementAndGet()
                 pendingIncomingOffer = offer
                 activeRemoteHost = offer.callerHost
                 activeRemotePort = offer.callerPort
                 callStartedAtMillis = System.currentTimeMillis()
 
                 val myProfile = repository.getProfileOnce()
+                val settings = repository.settingsFlow.first()
                 val safety = if (myProfile != null) {
                     CryptoManager.computeSafetyCode(
                         myProfile.publicKeyBase64,
@@ -134,6 +240,9 @@ class CallSessionCoordinator(
                     peerPublicKeyBase64 = offer.callerPublicKeyBase64,
                     safetyCode = safety,
                     isVideoEnabled = offer.callType == CallType.VIDEO,
+                    isPrivacyShieldActive = settings.secureScreenEnabled,
+                    activeResolution = settings.cameraResolution,
+                    activeFps = settings.cameraFps,
                     audioRoute = audioRouteManager.state.value
                 )
                 CallNotificationManager.showIncomingNotification(context, offer.callerUsername, offer.callType)
@@ -167,23 +276,29 @@ class CallSessionCoordinator(
             }
         }
 
-        // Remote hangup / decline
+        // Remote hangup / explicit reject / busy
         scope.launch {
             localSignaling.remoteCallEnded.collect { (callId, reason) ->
-                if (_callState.value.callId == callId && _callState.value.phase != CallPhase.IDLE) {
-                    val wasDeclined = reason == "REJECTED"
-                    if (wasDeclined) {
-                        _events.tryEmit("${_callState.value.peerUsername} declined the call")
+                val cur = _callState.value
+                if (cur.callId == callId && cur.phase != CallPhase.IDLE && cur.phase != CallPhase.ENDED) {
+                    val isBusy = reason.equals("BUSY", ignoreCase = true)
+                    val isRejected = reason.equals("REJECTED", ignoreCase = true) || isBusy
+                    val notice = when {
+                        isBusy -> "${cur.peerUsername} is busy on another call"
+                        isRejected -> "Call rejected by ${cur.peerUsername}"
+                        else -> null
                     }
+                    notice?.let { _events.tryEmit(it) }
                     finalizeCall(
-                        status = if (wasDeclined) CallStatus.DECLINED else if (_callState.value.phase == CallPhase.CONNECTED) CallStatus.COMPLETED else CallStatus.MISSED,
-                        notifyRemote = false
+                        status = if (isRejected) CallStatus.DECLINED else if (cur.phase == CallPhase.CONNECTED) CallStatus.COMPLETED else CallStatus.MISSED,
+                        notifyRemote = false,
+                        endNotice = notice
                     )
                 }
             }
         }
 
-        // Local ICE candidates -> send over LAN when in a LAN call
+        // Local ICE candidates -> LAN
         scope.launch {
             webRtcEngine.localIceCandidates.collect { candidate ->
                 val host = activeRemoteHost
@@ -206,16 +321,13 @@ class CallSessionCoordinator(
         scope.launch {
             webRtcEngine.connectionState.collect { pcState ->
                 val cur = _callState.value
-                if (cur.phase == CallPhase.IDLE) return@collect
+                if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.ENDED) return@collect
                 when (pcState) {
                     PeerConnection.PeerConnectionState.CONNECTED -> {
                         if (cur.phase != CallPhase.CONNECTED) {
                             val now = System.currentTimeMillis()
                             _callState.update {
-                                it.copy(
-                                    phase = CallPhase.CONNECTED,
-                                    connectedAtMillis = now
-                                )
+                                it.copy(phase = CallPhase.CONNECTED, connectedAtMillis = now)
                             }
                             recomputeSafetyCodeWithDtls()
                             startTimer()
@@ -225,7 +337,7 @@ class CallSessionCoordinator(
                     PeerConnection.PeerConnectionState.FAILED,
                     PeerConnection.PeerConnectionState.DISCONNECTED -> {
                         if (cur.phase == CallPhase.CONNECTED) {
-                            _events.tryEmit("Peer connection ended")
+                            _events.tryEmit("Call ended")
                             finalizeCall(CallStatus.COMPLETED, notifyRemote = false)
                         }
                     }
@@ -234,7 +346,7 @@ class CallSessionCoordinator(
             }
         }
 
-        // Mirror engine video state & telemetry
+        // Engine state mirrors
         scope.launch {
             webRtcEngine.hasRemoteVideo.collect { hasVideo ->
                 _callState.update { it.copy(hasRemoteVideo = hasVideo) }
@@ -246,12 +358,20 @@ class CallSessionCoordinator(
             }
         }
         scope.launch {
+            webRtcEngine.isScreenSharing.collect { sharing ->
+                _callState.update { it.copy(isLocalScreenSharing = sharing) }
+            }
+        }
+        scope.launch {
+            webRtcEngine.systemAudioMixer.isCapturingSystemAudio.collect { sysAudio ->
+                _callState.update { it.copy(isSystemAudioActive = sysAudio) }
+            }
+        }
+        scope.launch {
             webRtcEngine.videoTelemetry.collect { telemetry ->
                 _callState.update { it.copy(telemetry = telemetry) }
             }
         }
-
-        // Mirror audio route updates into Call UI + Ongoing Notification
         scope.launch {
             audioRouteManager.state.collect { route ->
                 _callState.update { it.copy(audioRoute = route) }
@@ -261,17 +381,23 @@ class CallSessionCoordinator(
             }
         }
 
-        // Encrypted WebRTC DataChannel open -> run automatic P2P recovery / sync!
+        // Encrypted WebRTC DataChannel open -> recovery probe + peer telemetry heartbeat
         scope.launch {
             webRtcEngine.isDataChannelOpen.collect { open ->
-                if (open && !hasSyncedRecoveryOverDc) {
-                    hasSyncedRecoveryOverDc = true
-                    sendEncryptedDataChannelProbe()
+                if (open) {
+                    if (!hasSyncedRecoveryOverDc) {
+                        hasSyncedRecoveryOverDc = true
+                        sendEncryptedDataChannelProbe()
+                    }
+                    startTelemetryLoop()
+                } else {
+                    telemetryJob?.cancel()
+                    telemetryJob = null
                 }
             }
         }
 
-        // Incoming encrypted WebRTC DataChannel messages (AES-256-GCM inside DTLS!)
+        // Incoming encrypted WebRTC DataChannel messages
         scope.launch {
             webRtcEngine.dataChannelMessages.collect { rawCipher ->
                 handleEncryptedDataChannelMessage(rawCipher)
@@ -279,19 +405,17 @@ class CallSessionCoordinator(
         }
     }
 
-    /**
-     * Places a direct 1-tap encrypted call to an online friend on the local Wi-Fi/hotspot.
-     */
     fun startDirectFriendCall(friend: FriendEntity, callType: CallType) {
         scope.launch {
             val discovered = localSignaling.discoveredPeers.value[friend.friendDeviceId]
             val targetHost = discovered?.hostAddress ?: friend.lastHostAddress
             val targetPort = discovered?.port ?: friend.lastPort
             if (targetHost.isNullOrBlank() || targetPort <= 0) {
-                _events.tryEmit("${friend.username} isn't on local Wi-Fi. Use QR / Invite Code to call anywhere!")
+                _events.tryEmit("${friend.username} isn't on local Wi-Fi. Pair or share an Invite Code!")
                 return@launch
             }
 
+            sessionGeneration.incrementAndGet()
             val myProfile = repository.getProfileOnce() ?: return@launch
             val settings = repository.settingsFlow.first()
             val callId = UUID.randomUUID().toString()
@@ -301,7 +425,6 @@ class CallSessionCoordinator(
             hasSyncedRecoveryOverDc = false
 
             audioRouteManager.startForCall(defaultToSpeaker = callType == CallType.VIDEO)
-
             val baseSafety = CryptoManager.computeSafetyCode(myProfile.publicKeyBase64, friend.publicKeyBase64)
             _callState.value = ActiveCallUiState(
                 phase = CallPhase.OUTGOING_RINGING,
@@ -313,12 +436,17 @@ class CallSessionCoordinator(
                 peerPublicKeyBase64 = friend.publicKeyBase64,
                 safetyCode = baseSafety,
                 isVideoEnabled = callType == CallType.VIDEO,
+                isPrivacyShieldActive = settings.secureScreenEnabled,
+                activeResolution = settings.cameraResolution,
+                activeFps = settings.cameraFps,
                 audioRoute = audioRouteManager.state.value
             )
 
             webRtcEngine.startSession(
                 isVideoCall = callType == CallType.VIDEO,
-                videoPreset = settings.videoQualityPreset,
+                cameraResolution = settings.cameraResolution,
+                cameraFps = settings.cameraFps,
+                adaptiveBitrate = settings.adaptiveBitrateEnabled,
                 noiseSuppression = settings.noiseSuppressionEnabled,
                 isInitiator = true
             )
@@ -341,9 +469,6 @@ class CallSessionCoordinator(
         }
     }
 
-    /**
-     * Accepts an incoming LAN call offer (from in-app popup or Android CallStyle notification).
-     */
     fun acceptIncomingLanCall() {
         val offer = pendingIncomingOffer ?: return
         pendingIncomingOffer = null
@@ -357,7 +482,9 @@ class CallSessionCoordinator(
             _callState.update { it.copy(phase = CallPhase.CONNECTING) }
             webRtcEngine.startSession(
                 isVideoCall = offer.callType == CallType.VIDEO,
-                videoPreset = settings.videoQualityPreset,
+                cameraResolution = settings.cameraResolution,
+                cameraFps = settings.cameraFps,
+                adaptiveBitrate = settings.adaptiveBitrateEnabled,
                 noiseSuppression = settings.noiseSuppressionEnabled,
                 isInitiator = false,
                 pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
@@ -383,20 +510,22 @@ class CallSessionCoordinator(
         pendingIncomingOffer = null
         CallNotificationManager.cancelIncomingNotification(context)
         if (offer != null) {
-            localSignaling.sendCallEnd(offer.callerHost, offer.callerPort, offer.callId, rejected = true)
+            localSignaling.sendCallEnd(
+                host = offer.callerHost,
+                port = offer.callerPort,
+                callId = offer.callId,
+                rejected = true
+            )
         }
         finalizeCall(CallStatus.DECLINED, notifyRemote = false)
     }
 
     // =========================================================================
-    // 100% SERVERLESS CROSS-NETWORK QR / INVITE CODE HANDSHAKE
+    // SERVERLESS CROSS-NETWORK QR / INVITE CODE HANDSHAKE
     // =========================================================================
 
-    /**
-     * Step 1 (Initiator): Starts a WebRTC session, gathers full STUN/host ICE candidates,
-     * and produces a cryptographically signed Invite Code ("PC1:...") & QR payload.
-     */
     suspend fun createServerlessInviteOffer(callType: CallType): String? {
+        sessionGeneration.incrementAndGet()
         val profile = repository.getProfileOnce() ?: return null
         val settings = repository.settingsFlow.first()
         val callId = UUID.randomUUID().toString()
@@ -408,7 +537,9 @@ class CallSessionCoordinator(
         audioRouteManager.startForCall(defaultToSpeaker = callType == CallType.VIDEO)
         webRtcEngine.startSession(
             isVideoCall = callType == CallType.VIDEO,
-            videoPreset = settings.videoQualityPreset,
+            cameraResolution = settings.cameraResolution,
+            cameraFps = settings.cameraFps,
+            adaptiveBitrate = settings.adaptiveBitrateEnabled,
             noiseSuppression = settings.noiseSuppressionEnabled,
             isInitiator = true
         )
@@ -433,6 +564,9 @@ class CallSessionCoordinator(
             direction = CallDirection.OUTGOING,
             peerUsername = "Awaiting Reply Code…",
             isVideoEnabled = callType == CallType.VIDEO,
+            isPrivacyShieldActive = settings.secureScreenEnabled,
+            activeResolution = settings.cameraResolution,
+            activeFps = settings.cameraFps,
             audioRoute = audioRouteManager.state.value,
             isServerlessQrSession = true,
             generatedOfferCode = signedCode
@@ -440,11 +574,8 @@ class CallSessionCoordinator(
         return signedCode
     }
 
-    /**
-     * Step 2 (Responder): Accepts a verified Offer invite payload, saves the peer as a friend
-     * with their pinned public key, and returns the signed Reply Code ("PC1:...") to show/send back.
-     */
     suspend fun acceptServerlessInviteOffer(offer: ServerlessInvitePayload): String? {
+        sessionGeneration.incrementAndGet()
         val profile = repository.getProfileOnce() ?: return null
         val settings = repository.settingsFlow.first()
         callStartedAtMillis = System.currentTimeMillis()
@@ -452,7 +583,6 @@ class CallSessionCoordinator(
         activeRemoteHost = null
         activeRemotePort = 0
 
-        // Persist accepted friend with pinned EC P-256 identity key
         val friend = repository.upsertFriend(
             friendDeviceId = offer.deviceId,
             username = offer.username,
@@ -462,7 +592,9 @@ class CallSessionCoordinator(
         audioRouteManager.startForCall(defaultToSpeaker = offer.callType == CallType.VIDEO)
         webRtcEngine.startSession(
             isVideoCall = offer.callType == CallType.VIDEO,
-            videoPreset = settings.videoQualityPreset,
+            cameraResolution = settings.cameraResolution,
+            cameraFps = settings.cameraFps,
+            adaptiveBitrate = settings.adaptiveBitrateEnabled,
             noiseSuppression = settings.noiseSuppressionEnabled,
             isInitiator = false,
             pinnedPeerDtlsFingerprint = offer.dtlsFingerprint
@@ -502,6 +634,9 @@ class CallSessionCoordinator(
             peerPublicKeyBase64 = friend.publicKeyBase64,
             safetyCode = safety,
             isVideoEnabled = offer.callType == CallType.VIDEO,
+            isPrivacyShieldActive = settings.secureScreenEnabled,
+            activeResolution = settings.cameraResolution,
+            activeFps = settings.cameraFps,
             audioRoute = audioRouteManager.state.value,
             isServerlessQrSession = true,
             generatedAnswerCode = replyCode
@@ -510,10 +645,6 @@ class CallSessionCoordinator(
         return replyCode
     }
 
-    /**
-     * Step 3 (Initiator): Applies the verified Reply Code from the responder, pinning their
-     * public key + DTLS fingerprint and snapping open the direct encrypted WebRTC tunnel!
-     */
     suspend fun applyServerlessReplyAnswer(answer: ServerlessInvitePayload): Boolean {
         val profile = repository.getProfileOnce() ?: return false
         val cur = _callState.value
@@ -548,7 +679,7 @@ class CallSessionCoordinator(
     }
 
     // =========================================================================
-    // LIVE CALL CONTROLS (SYNCED BETWEEN UI & NOTIFICATION)
+    // LIVE CALL CONTROLS, SCREEN SHARING, REMOTE CAMERA & QUALITY
     // =========================================================================
 
     fun toggleMute() {
@@ -574,10 +705,273 @@ class CallSessionCoordinator(
         val nextEnabled = !_callState.value.isVideoEnabled
         webRtcEngine.setVideoEnabled(nextEnabled)
         _callState.update { it.copy(isVideoEnabled = nextEnabled) }
+        pushTelemetryOnce()
     }
 
     fun switchCamera() {
         webRtcEngine.switchCamera()
+    }
+
+    fun togglePrivacyShield() {
+        _callState.update { it.copy(isPrivacyShieldActive = !it.isPrivacyShieldActive) }
+    }
+
+    fun setLocalPipMode(inPip: Boolean) {
+        if (localInPipMode != inPip) {
+            localInPipMode = inPip
+            pushTelemetryOnce()
+        }
+    }
+
+    fun updateLiveQuality(resolution: ResolutionOption, fps: FpsOption) {
+        scope.launch {
+            val settings = repository.settingsFlow.first()
+            webRtcEngine.updateCaptureQuality(resolution, fps, settings.adaptiveBitrateEnabled)
+            _callState.update { it.copy(activeResolution = resolution, activeFps = fps) }
+            _events.tryEmit("Quality set to ${resolution.label} • ${fps.label}")
+        }
+    }
+
+    fun startScreenShare(projectionIntent: Intent) {
+        scope.launch {
+            val cur = _callState.value
+            if (cur.phase != CallPhase.CONNECTED && cur.phase != CallPhase.CONNECTING) return@launch
+            val settings = repository.settingsFlow.first()
+            // Promote Foreground Service to MEDIA_PROJECTION before starting ScreenCapturerAndroid (Android 14+)
+            syncOngoingNotification(includeMediaProjection = true)
+            delay(150L)
+
+            val started = webRtcEngine.startScreenShare(
+                projectionIntent = projectionIntent,
+                resolution = settings.screenShareResolution,
+                fpsOption = settings.screenShareFps,
+                onProjectionStopped = {
+                    scope.launch {
+                        syncOngoingNotification(includeMediaProjection = false)
+                        pushTelemetryOnce()
+                    }
+                }
+            )
+            if (started) {
+                _callState.update {
+                    it.copy(
+                        isLocalScreenSharing = true,
+                        activeResolution = settings.screenShareResolution,
+                        activeFps = settings.screenShareFps
+                    )
+                }
+                pushTelemetryOnce()
+                _events.tryEmit("Screen sharing started (${settings.screenShareResolution.label} • ${settings.screenShareFps.label})")
+            } else {
+                syncOngoingNotification(includeMediaProjection = false)
+                _events.tryEmit("Could not start screen sharing")
+            }
+        }
+    }
+
+    fun stopScreenShare() {
+        webRtcEngine.stopScreenShare()
+        scope.launch {
+            val settings = repository.settingsFlow.first()
+            _callState.update {
+                it.copy(
+                    isLocalScreenSharing = false,
+                    activeResolution = settings.cameraResolution,
+                    activeFps = settings.cameraFps
+                )
+            }
+            syncOngoingNotification(includeMediaProjection = false)
+            pushTelemetryOnce()
+        }
+    }
+
+    fun sendRemoteFlipCamera() {
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "CONTROL_COMMAND")
+            put("cmd", "FLIP_CAMERA")
+        })
+        _events.tryEmit("Requested ${_callState.value.peerUsername} to flip camera")
+    }
+
+    fun sendRemoteToggleCameraPower() {
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "CONTROL_COMMAND")
+            put("cmd", "TOGGLE_CAMERA_POWER")
+        })
+        _events.tryEmit("Requested ${_callState.value.peerUsername} to toggle camera")
+    }
+
+    // =========================================================================
+    // IN-CALL 4-OPTION SHARE (IMAGE, VIDEO, AUDIO, FILE) + LIVE PROGRESS BAR
+    // =========================================================================
+
+    fun shareInCallMedia(uri: Uri, kind: InCallMediaKind, isViewOnce: Boolean) {
+        outgoingTransferJob?.cancel()
+        outgoingTransferJob = scope.launch(Dispatchers.IO) {
+            val fallbackExt = when (kind) {
+                InCallMediaKind.IMAGE -> "jpg"
+                InCallMediaKind.VIDEO -> "mp4"
+                InCallMediaKind.AUDIO -> "m4a"
+                InCallMediaKind.FILE -> "bin"
+            }
+            val copied = ChatMediaStorage.copyUriToPrivateFile(context, uri, fallbackExt)
+            if (copied == null) {
+                _events.tryEmit("Unable to read selected ${kind.label.lowercase()}")
+                return@launch
+            }
+            val (file, displayName, sizeBytes) = copied
+            val mimeType = context.contentResolver.getType(uri) ?: when (kind) {
+                InCallMediaKind.IMAGE -> "image/jpeg"
+                InCallMediaKind.VIDEO -> "video/mp4"
+                InCallMediaKind.AUDIO -> "audio/mp4"
+                InCallMediaKind.FILE -> "application/octet-stream"
+            }
+            val transferId = UUID.randomUUID().toString()
+            if (kind == InCallMediaKind.FILE) {
+                outgoingPendingFiles[transferId] = OutgoingPendingFile(
+                    transferId = transferId,
+                    file = file,
+                    fileName = displayName,
+                    mimeType = mimeType
+                )
+                sendEncryptedJson(JSONObject().apply {
+                    put("kind", "INCALL_FILE_OFFER")
+                    put("transferId", transferId)
+                    put("fileName", displayName)
+                    put("mimeType", mimeType)
+                    put("totalBytes", sizeBytes)
+                })
+                _events.tryEmit("Sent file offer ($displayName) — waiting for ${_callState.value.peerUsername}")
+            } else {
+                streamInCallFile(
+                    transferId = transferId,
+                    file = file,
+                    fileName = displayName,
+                    mimeType = mimeType,
+                    kind = kind,
+                    isViewOnce = isViewOnce
+                )
+            }
+        }
+    }
+
+    private suspend fun streamInCallFile(
+        transferId: String,
+        file: File,
+        fileName: String,
+        mimeType: String,
+        kind: InCallMediaKind,
+        isViewOnce: Boolean
+    ) {
+        val bytes = try { file.readBytes() } catch (_: Exception) { return }
+        val total = bytes.size.toLong().coerceAtLeast(1L)
+        val startedAt = System.currentTimeMillis()
+
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "INCALL_MEDIA_START")
+            put("transferId", transferId)
+            put("mediaKind", kind.name)
+            put("fileName", fileName)
+            put("mimeType", mimeType)
+            put("totalBytes", total)
+            put("viewOnce", isViewOnce)
+        })
+
+        val chunkSize = 10 * 1024
+        var offset = 0
+        var seq = 0
+        while (offset < bytes.size && outgoingTransferJob?.isActive != false) {
+            val end = (offset + chunkSize).coerceAtMost(bytes.size)
+            val slice = bytes.copyOfRange(offset, end)
+            val ok = sendEncryptedJson(JSONObject().apply {
+                put("kind", "INCALL_MEDIA_CHUNK")
+                put("transferId", transferId)
+                put("seq", seq++)
+                put("b64", Base64.encodeToString(slice, Base64.NO_WRAP))
+            })
+            if (!ok) {
+                _callState.update { it.copy(activeInCallTransfer = null) }
+                _events.tryEmit("Transfer interrupted — DataChannel closed")
+                return
+            }
+            offset = end
+            val elapsedSec = ((System.currentTimeMillis() - startedAt).coerceAtLeast(250L)) / 1000.0
+            val speed = (offset / elapsedSec).toLong()
+            _callState.update {
+                it.copy(
+                    activeInCallTransfer = ActiveInCallTransfer(
+                        transferId = transferId,
+                        fileName = fileName,
+                        kind = kind,
+                        transferredBytes = offset.toLong(),
+                        totalBytes = total,
+                        speedBytesPerSec = speed,
+                        isOutgoing = true
+                    )
+                )
+            }
+            delay(18L)
+        }
+
+        if (offset >= bytes.size) {
+            sendEncryptedJson(JSONObject().apply {
+                put("kind", "INCALL_MEDIA_END")
+                put("transferId", transferId)
+            })
+            _callState.update { it.copy(activeInCallTransfer = null) }
+            _events.tryEmit("Shared $fileName")
+        }
+    }
+
+    fun acceptPendingFileOffer() {
+        val offer = _callState.value.pendingFileOffer ?: return
+        _callState.update { it.copy(pendingFileOffer = null) }
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "INCALL_FILE_ACCEPT")
+            put("transferId", offer.transferId)
+        })
+    }
+
+    fun declinePendingFileOffer() {
+        val offer = _callState.value.pendingFileOffer ?: return
+        _callState.update { it.copy(pendingFileOffer = null) }
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "INCALL_FILE_DECLINE")
+            put("transferId", offer.transferId)
+        })
+    }
+
+    fun cancelInCallTransfer() {
+        val active = _callState.value.activeInCallTransfer ?: return
+        outgoingTransferJob?.cancel()
+        outgoingTransferJob = null
+        incomingInCallBuffers.remove(active.transferId)
+        _callState.update { it.copy(activeInCallTransfer = null) }
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "INCALL_MEDIA_CANCEL")
+            put("transferId", active.transferId)
+        })
+        _events.tryEmit("Transfer cancelled")
+    }
+
+    fun dismissInCallPopup() {
+        val popup = _callState.value.inCallPopupMedia
+        if (popup != null && popup.isViewOnce) {
+            ChatMediaStorage.secureDelete(popup.filePath)
+        }
+        _callState.update { it.copy(inCallPopupMedia = null) }
+    }
+
+    fun saveInCallPopupToGallery(): Boolean {
+        val popup = _callState.value.inCallPopupMedia ?: return false
+        if (popup.isViewOnce) return false
+        val saved = ChatMediaStorage.saveFileToPublicGallery(
+            context = context,
+            file = File(popup.filePath),
+            mimeType = popup.mimeType
+        )
+        _events.tryEmit(if (saved) "Saved ${popup.fileName} to Gallery" else "Could not save file")
+        return saved
     }
 
     fun attachLocalVideoSink(sink: VideoSink?) = webRtcEngine.attachLocalSink(sink)
@@ -589,10 +983,21 @@ class CallSessionCoordinator(
         finalizeCall(status = status, notifyRemote = true)
     }
 
-    private fun finalizeCall(status: CallStatus, notifyRemote: Boolean) {
+    private fun finalizeCall(
+        status: CallStatus,
+        notifyRemote: Boolean,
+        endNotice: String? = null
+    ) {
         val cur = _callState.value
+        val gen = sessionGeneration.incrementAndGet()
         timerJob?.cancel()
         timerJob = null
+        telemetryJob?.cancel()
+        telemetryJob = null
+        outgoingTransferJob?.cancel()
+        outgoingTransferJob = null
+        incomingInCallBuffers.clear()
+        outgoingPendingFiles.clear()
         pendingIncomingOffer = null
 
         CallNotificationManager.cancelIncomingNotification(context)
@@ -602,11 +1007,15 @@ class CallSessionCoordinator(
             val host = activeRemoteHost
             val port = activeRemotePort
             if (!host.isNullOrBlank() && port > 0 && cur.callId.isNotBlank()) {
-                localSignaling.sendCallEnd(host, port, cur.callId, rejected = status == CallStatus.DECLINED)
+                localSignaling.sendCallEnd(
+                    host = host,
+                    port = port,
+                    callId = cur.callId,
+                    rejected = status == CallStatus.DECLINED
+                )
             }
         }
 
-        // Save call record locally on device (if we had an identified peer)
         if (cur.callId.isNotBlank() && cur.peerDeviceId.isNotBlank() && cur.peerUsername.isNotBlank()) {
             val duration = cur.elapsedSeconds
             val started = if (callStartedAtMillis > 0L) callStartedAtMillis else System.currentTimeMillis()
@@ -629,7 +1038,25 @@ class CallSessionCoordinator(
         activeRemoteHost = null
         activeRemotePort = 0
         hasSyncedRecoveryOverDc = false
-        _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
+
+        if (!endNotice.isNullOrBlank()) {
+            _callState.value = cur.copy(
+                phase = CallPhase.ENDED,
+                endReasonMessage = endNotice,
+                isLocalScreenSharing = false,
+                activeInCallTransfer = null,
+                pendingFileOffer = null,
+                inCallPopupMedia = null
+            )
+            scope.launch {
+                delay(2400L)
+                if (sessionGeneration.get() == gen && _callState.value.phase == CallPhase.ENDED) {
+                    _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
+                }
+            }
+        } else {
+            _callState.value = ActiveCallUiState(phase = CallPhase.IDLE)
+        }
     }
 
     private fun startTimer() {
@@ -639,6 +1066,63 @@ class CallSessionCoordinator(
                 delay(1000L)
                 _callState.update { it.copy(elapsedSeconds = it.elapsedSeconds + 1L) }
             }
+        }
+    }
+
+    private fun startTelemetryLoop() {
+        telemetryJob?.cancel()
+        telemetryJob = scope.launch(Dispatchers.IO) {
+            while (isActive && webRtcEngine.isDataChannelOpen.value) {
+                pushTelemetryOnce()
+                delay(3000L)
+            }
+        }
+    }
+
+    private fun pushTelemetryOnce() {
+        if (!webRtcEngine.isDataChannelOpen.value) return
+        val (batPct, charging) = readBatterySnapshot()
+        val netLabel = readActiveNetworkLabel()
+        val cur = _callState.value
+        sendEncryptedJson(JSONObject().apply {
+            put("kind", "TELEMETRY_SYNC")
+            put("network", netLabel)
+            put("battery", batPct)
+            put("charging", charging)
+            put("pip", localInPipMode)
+            put("cam", cur.isVideoEnabled)
+            put("screen", cur.isLocalScreenSharing)
+        })
+    }
+
+    private fun readBatterySnapshot(): Pair<Int, Boolean> {
+        return try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            val pct = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else -1
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            pct to charging
+        } catch (_: Exception) {
+            -1 to false
+        }
+    }
+
+    private fun readActiveNetworkLabel(): String {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            when {
+                caps == null -> "Offline"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+                else -> "Connected"
+            }
+        } catch (_: Exception) {
+            "Direct P2P"
         }
     }
 
@@ -657,15 +1141,16 @@ class CallSessionCoordinator(
         }
     }
 
-    private fun syncOngoingNotification() {
+    private fun syncOngoingNotification(includeMediaProjection: Boolean = _callState.value.isLocalScreenSharing) {
         val cur = _callState.value
-        if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.INCOMING_RINGING || cur.peerUsername.isBlank()) {
+        if (cur.phase == CallPhase.IDLE || cur.phase == CallPhase.INCOMING_RINGING || cur.phase == CallPhase.ENDED || cur.peerUsername.isBlank()) {
             return
         }
-        val statusLabel = when (cur.phase) {
-            CallPhase.OUTGOING_RINGING -> "Ringing…"
-            CallPhase.CONNECTING -> "Securing E2EE link…"
-            CallPhase.CONNECTED -> if (cur.callType == CallType.VIDEO) "Encrypted Video Call" else "Encrypted Voice Call"
+        val statusLabel = when {
+            includeMediaProjection -> "Sharing Screen • Encrypted"
+            cur.phase == CallPhase.OUTGOING_RINGING -> "Ringing…"
+            cur.phase == CallPhase.CONNECTING -> "Securing E2EE link…"
+            cur.phase == CallPhase.CONNECTED -> if (cur.callType == CallType.VIDEO) "Encrypted Video Call" else "Encrypted Voice Call"
             else -> "OurCall"
         }
         CallForegroundService.startOrUpdate(
@@ -675,27 +1160,32 @@ class CallSessionCoordinator(
             statusLabel = statusLabel,
             isMuted = cur.isMuted,
             isSpeakerOn = cur.audioRoute.isSpeakerOn,
-            connectedAtMillis = cur.connectedAtMillis
+            connectedAtMillis = cur.connectedAtMillis,
+            includeMediaProjection = includeMediaProjection
         )
     }
 
     // =========================================================================
-    // DOUBLE-ENCRYPTED (AES-256-GCM) WEBRTC DATACHANNEL SYNC & RECOVERY
+    // DOUBLE-ENCRYPTED (AES-256-GCM) WEBRTC DATACHANNEL DISPATCHER
     // =========================================================================
+
+    private fun sendEncryptedJson(json: JSONObject): Boolean {
+        val myProfile = kotlinx.coroutines.runBlocking { repository.getProfileOnce() } ?: return false
+        val peerPub = _callState.value.peerPublicKeyBase64
+        if (peerPub.isBlank()) return false
+        val encrypted = CryptoManager.encryptForPeer(myProfile.privateKeyBase64, peerPub, json.toString())
+        return webRtcEngine.sendDataChannelText(encrypted)
+    }
 
     private fun sendEncryptedDataChannelProbe() {
         scope.launch(Dispatchers.IO) {
             val myProfile = repository.getProfileOnce() ?: return@launch
-            val peerPub = _callState.value.peerPublicKeyBase64
-            if (peerPub.isBlank()) return@launch
-            val msg = JSONObject().apply {
+            sendEncryptedJson(JSONObject().apply {
                 put("kind", "RECOVERY_PROBE")
                 put("deviceId", myProfile.deviceId)
                 put("username", myProfile.username)
                 put("publicKey", myProfile.publicKeyBase64)
-            }.toString()
-            val encrypted = CryptoManager.encryptForPeer(myProfile.privateKeyBase64, peerPub, msg)
-            webRtcEngine.sendDataChannelText(encrypted)
+            })
         }
     }
 
@@ -706,11 +1196,8 @@ class CallSessionCoordinator(
             if (peerPub.isBlank()) return@launch
             val plaintext = CryptoManager.decryptFromPeer(myProfile.privateKeyBase64, peerPub, ciphertext)
                 ?: return@launch
-            val obj = try {
-                JSONObject(plaintext)
-            } catch (_: Exception) {
-                return@launch
-            }
+            val obj = try { JSONObject(plaintext) } catch (_: Exception) { return@launch }
+
             when (obj.optString("kind")) {
                 "RECOVERY_PROBE" -> {
                     val bundle = repository.buildRecoveryBundleIfMatched(
@@ -718,21 +1205,167 @@ class CallSessionCoordinator(
                         probeUsername = obj.getString("username"),
                         probeNewPublicKey = obj.getString("publicKey")
                     ) ?: return@launch
-                    val reply = JSONObject().apply {
+                    sendEncryptedJson(JSONObject().apply {
                         put("kind", "RECOVERY_BUNDLE")
                         put("bundle", bundle)
-                    }.toString()
-                    val encReply = CryptoManager.encryptForPeer(myProfile.privateKeyBase64, peerPub, reply)
-                    webRtcEngine.sendDataChannelText(encReply)
+                    })
                 }
                 "RECOVERY_BUNDLE" -> {
                     val bundleStr = obj.optString("bundle", "")
                     if (bundleStr.isNotBlank()) {
                         val restored = repository.ingestRecoveryBundle(bundleStr)
                         if (restored != null && restored.second > 0) {
-                            _events.tryEmit("Synced ${restored.second} call record(s) directly from ${restored.first}")
+                            _events.tryEmit("Synced ${restored.second} call record(s) from ${restored.first}")
                         }
                     }
+                }
+                "CONTROL_COMMAND" -> {
+                    when (obj.optString("cmd")) {
+                        "FLIP_CAMERA" -> {
+                            scope.launch(Dispatchers.Main.immediate) {
+                                switchCamera()
+                                _events.tryEmit("${_callState.value.peerUsername} flipped your camera")
+                            }
+                        }
+                        "TOGGLE_CAMERA_POWER" -> {
+                            scope.launch(Dispatchers.Main.immediate) {
+                                toggleVideo()
+                                _events.tryEmit("${_callState.value.peerUsername} toggled your camera")
+                            }
+                        }
+                    }
+                }
+                "TELEMETRY_SYNC" -> {
+                    val pt = PeerTelemetry(
+                        networkType = obj.optString("network", "Direct P2P"),
+                        batteryPercent = obj.optInt("battery", -1),
+                        isCharging = obj.optBoolean("charging", false),
+                        isInPipMode = obj.optBoolean("pip", false),
+                        isCameraEnabled = obj.optBoolean("cam", true),
+                        isScreenSharing = obj.optBoolean("screen", false)
+                    )
+                    _callState.update { it.copy(peerTelemetry = pt) }
+                }
+                "INCALL_FILE_OFFER" -> {
+                    val offer = PendingFileOffer(
+                        transferId = obj.getString("transferId"),
+                        fileName = obj.optString("fileName", "shared_file"),
+                        mimeType = obj.optString("mimeType", "application/octet-stream"),
+                        totalBytes = obj.optLong("totalBytes", 0L),
+                        senderUsername = _callState.value.peerUsername
+                    )
+                    _callState.update { it.copy(pendingFileOffer = offer) }
+                }
+                "INCALL_FILE_ACCEPT" -> {
+                    val tid = obj.optString("transferId", "")
+                    val pending = outgoingPendingFiles.remove(tid) ?: return@launch
+                    outgoingTransferJob?.cancel()
+                    outgoingTransferJob = scope.launch(Dispatchers.IO) {
+                        streamInCallFile(
+                            transferId = pending.transferId,
+                            file = pending.file,
+                            fileName = pending.fileName,
+                            mimeType = pending.mimeType,
+                            kind = InCallMediaKind.FILE,
+                            isViewOnce = false
+                        )
+                    }
+                }
+                "INCALL_FILE_DECLINE" -> {
+                    val tid = obj.optString("transferId", "")
+                    outgoingPendingFiles.remove(tid)
+                    _events.tryEmit("${_callState.value.peerUsername} declined the file")
+                }
+                "INCALL_MEDIA_START" -> {
+                    val tid = obj.getString("transferId")
+                    val kind = InCallMediaKind.entries.firstOrNull { it.name == obj.optString("mediaKind") }
+                        ?: InCallMediaKind.FILE
+                    val buf = IncomingInCallBuffer(
+                        transferId = tid,
+                        kind = kind,
+                        fileName = obj.optString("fileName", "shared_media"),
+                        mimeType = obj.optString("mimeType", "application/octet-stream"),
+                        totalBytes = obj.optLong("totalBytes", 1L).coerceAtLeast(1L),
+                        isViewOnce = obj.optBoolean("viewOnce", false),
+                        startedAt = System.currentTimeMillis()
+                    )
+                    incomingInCallBuffers[tid] = buf
+                    _callState.update {
+                        it.copy(
+                            activeInCallTransfer = ActiveInCallTransfer(
+                                transferId = tid,
+                                fileName = buf.fileName,
+                                kind = kind,
+                                transferredBytes = 0L,
+                                totalBytes = buf.totalBytes,
+                                speedBytesPerSec = 0L,
+                                isOutgoing = false
+                            )
+                        )
+                    }
+                }
+                "INCALL_MEDIA_CHUNK" -> {
+                    val tid = obj.optString("transferId", "")
+                    val buf = incomingInCallBuffers[tid] ?: return@launch
+                    val chunk = Base64.decode(obj.getString("b64"), Base64.NO_WRAP)
+                    buf.output.write(chunk)
+                    val got = buf.output.size().toLong()
+                    val elapsedSec = ((System.currentTimeMillis() - buf.startedAt).coerceAtLeast(250L)) / 1000.0
+                    _callState.update {
+                        it.copy(
+                            activeInCallTransfer = ActiveInCallTransfer(
+                                transferId = tid,
+                                fileName = buf.fileName,
+                                kind = buf.kind,
+                                transferredBytes = got,
+                                totalBytes = buf.totalBytes,
+                                speedBytesPerSec = (got / elapsedSec).toLong(),
+                                isOutgoing = false
+                            )
+                        )
+                    }
+                }
+                "INCALL_MEDIA_END" -> {
+                    val tid = obj.optString("transferId", "")
+                    val buf = incomingInCallBuffers.remove(tid) ?: return@launch
+                    val fallbackExt = when (buf.kind) {
+                        InCallMediaKind.IMAGE -> "jpg"
+                        InCallMediaKind.VIDEO -> "mp4"
+                        InCallMediaKind.AUDIO -> "m4a"
+                        InCallMediaKind.FILE -> "bin"
+                    }
+                    val savedFile = ChatMediaStorage.saveBytesToPrivateFile(
+                        context = context,
+                        bytes = buf.output.toByteArray(),
+                        fileName = buf.fileName,
+                        fallbackExt = fallbackExt
+                    )
+                    _callState.update { it.copy(activeInCallTransfer = null) }
+                    if (buf.kind == InCallMediaKind.FILE) {
+                        ChatMediaStorage.saveFileToPublicGallery(context, savedFile, buf.mimeType)
+                        _events.tryEmit("Received ${buf.fileName}")
+                    } else {
+                        _callState.update {
+                            it.copy(
+                                inCallPopupMedia = InCallPopupMedia(
+                                    transferId = tid,
+                                    kind = buf.kind,
+                                    filePath = savedFile.absolutePath,
+                                    fileName = buf.fileName,
+                                    mimeType = buf.mimeType,
+                                    isViewOnce = buf.isViewOnce,
+                                    senderUsername = it.peerUsername
+                                )
+                            )
+                        }
+                    }
+                }
+                "INCALL_MEDIA_CANCEL" -> {
+                    val tid = obj.optString("transferId", "")
+                    incomingInCallBuffers.remove(tid)
+                    outgoingTransferJob?.cancel()
+                    _callState.update { it.copy(activeInCallTransfer = null) }
+                    _events.tryEmit("Peer cancelled the transfer")
                 }
             }
         }

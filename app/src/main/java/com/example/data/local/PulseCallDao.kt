@@ -20,7 +20,7 @@ interface PulseCallDao {
     suspend fun saveProfile(profile: LocalProfileEntity)
 
     // --- Friends ---
-    @Query("SELECT * FROM friends ORDER BY lastSeenAt DESC, username ASC")
+    @Query("SELECT * FROM friends ORDER BY isFavorite DESC, lastSeenAt DESC, username ASC")
     fun observeFriends(): Flow<List<FriendEntity>>
 
     @Query("SELECT * FROM friends")
@@ -40,6 +40,9 @@ interface PulseCallDao {
 
     @Query("UPDATE friends SET publicKeyBase64 = :publicKey, safetyCode = :safetyCode, lastSeenAt = :seenAt WHERE friendDeviceId = :deviceId")
     suspend fun updateFriendKey(deviceId: String, publicKey: String, safetyCode: String, seenAt: Long)
+
+    @Query("UPDATE friends SET isFavorite = :favorite WHERE friendDeviceId = :deviceId")
+    suspend fun setFriendFavorite(deviceId: String, favorite: Boolean)
 
     @Query("DELETE FROM friends WHERE friendDeviceId = :deviceId")
     suspend fun deleteFriend(deviceId: String)
@@ -62,4 +65,57 @@ interface PulseCallDao {
 
     @Query("DELETE FROM call_records WHERE friendDeviceId = :friendDeviceId")
     suspend fun deleteCallsForFriend(friendDeviceId: String)
+
+    // --- P2P Chat Messages ---
+    @Query("SELECT * FROM chat_messages WHERE peerDeviceId = :peerDeviceId ORDER BY createdAt ASC")
+    fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>>
+
+    @Query(
+        """
+        SELECT c.* FROM chat_messages c
+        INNER JOIN (
+            SELECT peerDeviceId, MAX(createdAt) AS maxCreated
+            FROM chat_messages
+            GROUP BY peerDeviceId
+        ) latest
+        ON c.peerDeviceId = latest.peerDeviceId AND c.createdAt = latest.maxCreated
+        """
+    )
+    fun observeLatestMessagesByPeer(): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT peerDeviceId, COUNT(*) AS unreadCount FROM chat_messages WHERE isUnread = 1 GROUP BY peerDeviceId")
+    fun observeUnreadCounts(): Flow<List<PeerUnreadCount>>
+
+    @Query(
+        """
+        SELECT * FROM chat_messages
+        WHERE peerDeviceId = :peerDeviceId
+          AND messageType IN ('IMAGE', 'VIDEO', 'AUDIO', 'VOICE_NOTE', 'FILE')
+          AND isViewOnce = 0
+          AND mediaPath IS NOT NULL
+        ORDER BY createdAt DESC
+        """
+    )
+    fun observeSharedMedia(peerDeviceId: String): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT * FROM chat_messages WHERE messageId = :messageId LIMIT 1")
+    suspend fun getChatMessageById(messageId: String): ChatMessageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChatMessage(message: ChatMessageEntity)
+
+    @Query("UPDATE chat_messages SET deliveryStatus = :status WHERE messageId = :messageId")
+    suspend fun updateChatDeliveryStatus(messageId: String, status: String)
+
+    @Query("UPDATE chat_messages SET isUnread = 0 WHERE peerDeviceId = :peerDeviceId AND isUnread = 1")
+    suspend fun markPeerMessagesRead(peerDeviceId: String)
+
+    @Query("UPDATE chat_messages SET isViewed = 1, mediaPath = NULL WHERE messageId = :messageId")
+    suspend fun markViewOnceConsumed(messageId: String)
+
+    @Query("DELETE FROM chat_messages WHERE messageId = :messageId")
+    suspend fun deleteChatMessage(messageId: String)
+
+    @Query("DELETE FROM chat_messages WHERE peerDeviceId = :peerDeviceId")
+    suspend fun deleteChatMessagesForPeer(peerDeviceId: String)
 }

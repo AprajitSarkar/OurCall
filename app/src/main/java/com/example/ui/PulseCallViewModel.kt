@@ -9,17 +9,24 @@ import com.example.call.CallSessionCoordinator
 import com.example.data.PulseCallRepository
 import com.example.data.local.CallRecordEntity
 import com.example.data.local.CallType
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatMessageType
+import com.example.data.local.FpsOption
 import com.example.data.local.FriendEntity
 import com.example.data.local.LocalProfileEntity
+import com.example.data.local.ResolutionOption
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.data.local.VideoQualityPreset
+import com.example.p2p.ActiveRoomLobby
 import com.example.p2p.DiscoveredPeer
 import com.example.p2p.IncomingFriendRequest
 import com.example.p2p.InviteCodeCodec
 import com.example.p2p.InviteKind
 import com.example.p2p.LocalNetworkSignaling
+import com.example.p2p.PairingCodec
 import com.example.p2p.ServerlessInvitePayload
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,6 +36,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class InviteSessionUiState(
     val isGenerating: Boolean = false,
@@ -54,18 +62,31 @@ class PulseCallViewModel(
     val callHistory: StateFlow<List<CallRecordEntity>> = repository.callHistoryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
+    val latestChatByPeer: StateFlow<Map<String, ChatMessageEntity>> = repository.latestChatByPeerFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val unreadCounts: StateFlow<Map<String, Int>> = repository.unreadCountsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
     val settings: StateFlow<UserSettings> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, UserSettings())
 
     val discoveredPeers: StateFlow<Map<String, DiscoveredPeer>> = localSignaling.discoveredPeers
     val isLocalDiscoveryActive: StateFlow<Boolean> = localSignaling.isLocalActive
     val incomingFriendRequests: StateFlow<List<IncomingFriendRequest>> = localSignaling.incomingFriendRequests
+    val typingPeers: StateFlow<Set<String>> = localSignaling.typingPeers
+    val transferProgress: StateFlow<Map<String, Float>> = localSignaling.transferProgress
+    val myPairCode: StateFlow<String> = localSignaling.myPairCode
+    val activeRoom: StateFlow<ActiveRoomLobby?> = localSignaling.activeRoom
     val activeCall: StateFlow<ActiveCallUiState> = callCoordinator.callState
+
+    private val _myPairQrUri = MutableStateFlow("")
+    val myPairQrUri: StateFlow<String> = _myPairQrUri.asStateFlow()
 
     private val _inviteUiState = MutableStateFlow(InviteSessionUiState())
     val inviteUiState: StateFlow<InviteSessionUiState> = _inviteUiState.asStateFlow()
 
-    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 24)
     val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
     init {
@@ -79,7 +100,22 @@ class PulseCallViewModel(
             profile.collect { prof ->
                 if (prof != null) {
                     localSignaling.startIfReady()
+                    refreshMyPairQrUri()
                 }
+            }
+        }
+        viewModelScope.launch {
+            myPairCode.collect {
+                refreshMyPairQrUri()
+            }
+        }
+    }
+
+    private fun refreshMyPairQrUri() {
+        viewModelScope.launch {
+            val uri = localSignaling.buildMySignedPairQrUri()
+            if (!uri.isNullOrBlank()) {
+                _myPairQrUri.value = uri
             }
         }
     }
@@ -94,20 +130,21 @@ class PulseCallViewModel(
         viewModelScope.launch {
             repository.createOrUpdateProfile(username.trim())
             localSignaling.refreshAdvertising()
+            refreshMyPairQrUri()
             onSaved()
         }
     }
 
-    fun sendFriendRequest(peer: DiscoveredPeer) {
-        localSignaling.sendFriendRequest(peer)
-    }
+    // --- Friends, Pairing & Multi-User Call Rooms ---
 
-    fun acceptFriendRequest(request: IncomingFriendRequest) {
-        localSignaling.acceptFriendRequest(request)
-    }
+    fun sendFriendRequest(peer: DiscoveredPeer) = localSignaling.sendFriendRequest(peer)
+    fun acceptFriendRequest(request: IncomingFriendRequest) = localSignaling.acceptFriendRequest(request)
+    fun rejectFriendRequest(request: IncomingFriendRequest) = localSignaling.rejectFriendRequest(request)
 
-    fun rejectFriendRequest(request: IncomingFriendRequest) {
-        localSignaling.rejectFriendRequest(request)
+    fun toggleFavorite(friend: FriendEntity) {
+        viewModelScope.launch {
+            repository.setFriendFavorite(friend.friendDeviceId, !friend.isFavorite)
+        }
     }
 
     fun removeFriend(friendDeviceId: String) {
@@ -115,6 +152,27 @@ class PulseCallViewModel(
             repository.removeFriend(friendDeviceId)
             _snackbarMessages.tryEmit("Friend removed from this device")
         }
+    }
+
+    fun regeneratePairCode() {
+        localSignaling.regeneratePairCode()
+        refreshMyPairQrUri()
+    }
+
+    fun pairWithCode(code: String) {
+        localSignaling.pairByFiveDigitCode(code)
+    }
+
+    fun createRoom() {
+        localSignaling.createRoom()
+    }
+
+    fun joinRoom(roomCode: String) {
+        localSignaling.joinRoom(roomCode)
+    }
+
+    fun leaveRoom() {
+        localSignaling.leaveRoom()
     }
 
     fun startDirectCall(friend: FriendEntity, callType: CallType) {
@@ -125,7 +183,67 @@ class PulseCallViewModel(
         localSignaling.triggerRecoveryScan()
     }
 
-    // --- Serverless QR / Invite Code Handshake ---
+    // --- P2P WhatsApp-Style Chat & Media ---
+
+    fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
+        repository.observeChatMessages(peerDeviceId)
+
+    fun observeSharedMedia(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
+        repository.observeSharedMedia(peerDeviceId)
+
+    fun openChat(peerDeviceId: String) {
+        localSignaling.activeOpenChatPeerId = peerDeviceId
+        viewModelScope.launch {
+            repository.markPeerMessagesRead(peerDeviceId)
+        }
+    }
+
+    fun closeChat(peerDeviceId: String) {
+        if (localSignaling.activeOpenChatPeerId == peerDeviceId) {
+            localSignaling.activeOpenChatPeerId = null
+        }
+        localSignaling.sendTypingStatus(peerDeviceId, false)
+    }
+
+    fun sendTypingStatus(peerDeviceId: String, isTyping: Boolean) {
+        localSignaling.sendTypingStatus(peerDeviceId, isTyping)
+    }
+
+    fun sendChatText(peerDeviceId: String, text: String) {
+        localSignaling.sendChatText(peerDeviceId, text)
+    }
+
+    fun sendChatMedia(
+        peerDeviceId: String,
+        file: File,
+        messageType: ChatMessageType,
+        mimeType: String,
+        caption: String,
+        isViewOnce: Boolean,
+        durationSeconds: Long
+    ) {
+        localSignaling.sendChatMedia(
+            peerDeviceId = peerDeviceId,
+            file = file,
+            messageType = messageType,
+            mimeType = mimeType,
+            caption = caption,
+            isViewOnce = isViewOnce,
+            durationSeconds = durationSeconds
+        )
+    }
+
+    fun cancelMediaTransfer(messageId: String) {
+        localSignaling.cancelMediaTransfer(messageId)
+    }
+
+    fun consumeViewOnce(messageId: String) {
+        viewModelScope.launch {
+            repository.consumeViewOnceMessage(messageId)
+        }
+    }
+
+    // --- Unified QR / Code Scanner & Serverless Invite Handshake ---
 
     fun generateServerlessOffer(callType: CallType) {
         viewModelScope.launch {
@@ -150,11 +268,30 @@ class PulseCallViewModel(
     }
 
     fun processScannedOrPastedCode(rawCode: String) {
-        val decoded = InviteCodeCodec.decodeAndVerifyInvite(rawCode)
+        val trimmed = rawCode.trim()
+        // 1. Signed OurCall Pair QR URI (ourcall://pair?d=...)
+        if (trimmed.startsWith(PairingCodec.PAIR_URI_PREFIX, ignoreCase = true)) {
+            val pairPayload = PairingCodec.decodeAndVerifyPairUri(trimmed)
+            if (pairPayload != null) {
+                localSignaling.pairBySignedPayload(pairPayload)
+                return
+            } else {
+                _snackbarMessages.tryEmit("Invalid or tampered OurCall Pair QR code.")
+                return
+            }
+        }
+        // 2. Direct 5-digit pairing code
+        if (trimmed.matches(Regex("^\\d{5}$"))) {
+            localSignaling.pairByFiveDigitCode(trimmed)
+            return
+        }
+        // 3. Serverless WebRTC Invite Offer / Reply Code (PC1:...)
+        val decoded = InviteCodeCodec.decodeAndVerifyInvite(trimmed)
         if (decoded == null) {
             _inviteUiState.value = _inviteUiState.value.copy(
                 errorNote = "Invalid or tampered OurCall code (ECDSA signature check failed)."
             )
+            _snackbarMessages.tryEmit("Invalid OurCall code")
             return
         }
 
@@ -233,6 +370,10 @@ class PulseCallViewModel(
         viewModelScope.launch { repository.setSecureScreenEnabled(enabled) }
     }
 
+    fun setSaveChatMediaToGallery(enabled: Boolean) {
+        viewModelScope.launch { repository.setSaveChatMediaToGallery(enabled) }
+    }
+
     fun setNoiseSuppressionEnabled(enabled: Boolean) {
         viewModelScope.launch { repository.setNoiseSuppressionEnabled(enabled) }
     }
@@ -243,6 +384,26 @@ class PulseCallViewModel(
 
     fun setVideoQualityPreset(preset: VideoQualityPreset) {
         viewModelScope.launch { repository.setVideoQualityPreset(preset) }
+    }
+
+    fun setCameraResolution(option: ResolutionOption) {
+        viewModelScope.launch { repository.setCameraResolution(option) }
+    }
+
+    fun setCameraFps(option: FpsOption) {
+        viewModelScope.launch { repository.setCameraFps(option) }
+    }
+
+    fun setScreenShareResolution(option: ResolutionOption) {
+        viewModelScope.launch { repository.setScreenShareResolution(option) }
+    }
+
+    fun setScreenShareFps(option: FpsOption) {
+        viewModelScope.launch { repository.setScreenShareFps(option) }
+    }
+
+    fun setAdaptiveBitrateEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setAdaptiveBitrateEnabled(enabled) }
     }
 
     companion object {

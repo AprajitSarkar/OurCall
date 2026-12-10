@@ -3,26 +3,34 @@ package com.example.data
 import android.annotation.SuppressLint
 import android.content.Context
 import android.provider.Settings
+import com.example.chat.ChatMediaStorage
 import com.example.crypto.CryptoManager
 import com.example.data.local.CallDirection
 import com.example.data.local.CallRecordEntity
 import com.example.data.local.CallStatus
 import com.example.data.local.CallType
+import com.example.data.local.ChatDeliveryStatus
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatMessageType
+import com.example.data.local.FpsOption
 import com.example.data.local.FriendEntity
 import com.example.data.local.LocalProfileEntity
+import com.example.data.local.PeerUnreadCount
 import com.example.data.local.PulseCallDao
+import com.example.data.local.ResolutionOption
 import com.example.data.local.SettingsDataStore
 import com.example.data.local.ThemeMode
 import com.example.data.local.UserSettings
 import com.example.data.local.VideoQualityPreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
 /**
  * Single source of truth for strictly on-device user identity, pinned-key friends,
- * call logs, and encrypted peer-to-peer recovery payloads.
+ * call logs, P2P chat messages, settings, and encrypted peer-to-peer recovery payloads.
  */
 class PulseCallRepository(
     private val context: Context,
@@ -34,13 +42,24 @@ class PulseCallRepository(
     val callHistoryFlow: Flow<List<CallRecordEntity>> = dao.observeCallHistory()
     val settingsFlow: Flow<UserSettings> = settingsStore.settingsFlow
 
+    val latestChatByPeerFlow: Flow<Map<String, ChatMessageEntity>> =
+        dao.observeLatestMessagesByPeer().map { list -> list.associateBy { it.peerDeviceId } }
+
+    val unreadCountsFlow: Flow<Map<String, Int>> =
+        dao.observeUnreadCounts().map { list -> list.associate { it.peerDeviceId to it.unreadCount } }
+
+    fun observeChatMessages(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
+        dao.observeChatMessages(peerDeviceId)
+
+    fun observeSharedMedia(peerDeviceId: String): Flow<List<ChatMessageEntity>> =
+        dao.observeSharedMedia(peerDeviceId)
+
     @SuppressLint("HardwareIds")
     fun getPersistentDeviceId(): String {
         val raw = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
         return if (!raw.isNullOrBlank()) {
             raw
         } else {
-            // Safe fallback for unit test environments where ANDROID_ID may be null
             "device-${UUID.nameUUIDFromBytes(context.packageName.toByteArray())}"
         }
     }
@@ -90,7 +109,8 @@ class PulseCallRepository(
             lastHostAddress = hostAddress ?: existing?.lastHostAddress,
             lastPort = if (port > 0) port else (existing?.lastPort ?: 0),
             addedAt = existing?.addedAt ?: System.currentTimeMillis(),
-            lastSeenAt = System.currentTimeMillis()
+            lastSeenAt = System.currentTimeMillis(),
+            isFavorite = existing?.isFavorite ?: false
         )
         dao.upsertFriend(friend)
         return friend
@@ -104,9 +124,14 @@ class PulseCallRepository(
         dao.updateFriendEndpoint(deviceId, host, port, System.currentTimeMillis())
     }
 
+    suspend fun setFriendFavorite(deviceId: String, favorite: Boolean) {
+        dao.setFriendFavorite(deviceId, favorite)
+    }
+
     suspend fun removeFriend(deviceId: String) {
         dao.deleteFriend(deviceId)
         dao.deleteCallsForFriend(deviceId)
+        dao.deleteChatMessagesForPeer(deviceId)
     }
 
     suspend fun saveCallRecord(record: CallRecordEntity) {
@@ -134,14 +159,62 @@ class PulseCallRepository(
             durationSeconds = durationSeconds
         )
         dao.upsertCallRecord(entity)
+
+        // Also log inline CALL_LOG card directly inside the peer's chat thread
+        val myDeviceId = dao.getProfileOnce()?.deviceId.orEmpty()
+        val endAt = startedAt + (durationSeconds * 1000L)
+        val label = when (status) {
+            CallStatus.COMPLETED -> if (callType == CallType.VIDEO) "Video call" else "Voice call"
+            CallStatus.MISSED -> if (direction == CallDirection.INCOMING) "Missed call" else "No answer"
+            CallStatus.DECLINED -> "Declined call"
+        }
+        dao.upsertChatMessage(
+            ChatMessageEntity(
+                messageId = "call_log_$callId",
+                peerDeviceId = friendDeviceId,
+                senderDeviceId = if (direction == CallDirection.OUTGOING) myDeviceId else friendDeviceId,
+                isOutgoing = direction == CallDirection.OUTGOING,
+                messageType = ChatMessageType.CALL_LOG.name,
+                textContent = label,
+                durationSeconds = durationSeconds,
+                deliveryStatus = ChatDeliveryStatus.DELIVERED.name,
+                isUnread = false,
+                createdAt = startedAt,
+                callType = callType.name,
+                callEndAt = endAt
+            )
+        )
         return entity
+    }
+
+    // --- Chat Persistence ---
+    suspend fun saveChatMessage(message: ChatMessageEntity) {
+        dao.upsertChatMessage(message)
+    }
+
+    suspend fun updateChatDeliveryStatus(messageId: String, status: ChatDeliveryStatus) {
+        dao.updateChatDeliveryStatus(messageId, status.name)
+    }
+
+    suspend fun markPeerMessagesRead(peerDeviceId: String) {
+        dao.markPeerMessagesRead(peerDeviceId)
+    }
+
+    suspend fun consumeViewOnceMessage(messageId: String) {
+        val msg = dao.getChatMessageById(messageId) ?: return
+        ChatMediaStorage.secureDelete(msg.mediaPath)
+        dao.markViewOnceConsumed(messageId)
+    }
+
+    suspend fun deleteChatMessage(messageId: String) {
+        val msg = dao.getChatMessageById(messageId)
+        ChatMediaStorage.secureDelete(msg?.mediaPath)
+        dao.deleteChatMessage(messageId)
     }
 
     /**
      * Checks if a reconnecting/reinstalled peer matches an existing local friend by BOTH
-     * deviceId and username (case-insensitive). If matched, updates the friend's fresh public key
-     * and returns a serialized JSON recovery bundle of their shared call history (with call
-     * directions inverted for the remote peer's perspective!).
+     * deviceId and username (case-insensitive).
      */
     suspend fun buildRecoveryBundleIfMatched(
         probeDeviceId: String,
@@ -152,7 +225,6 @@ class PulseCallRepository(
         val friend = dao.getFriendByDeviceId(probeDeviceId) ?: return null
         if (!friend.username.equals(probeUsername, ignoreCase = true)) return null
 
-        // Update friend's pinned public key after reinstall on the verified same device
         if (probeNewPublicKey.isNotBlank() && probeNewPublicKey != friend.publicKeyBase64) {
             val updatedSafety = CryptoManager.computeSafetyCode(
                 myProfile.publicKeyBase64,
@@ -169,7 +241,6 @@ class PulseCallRepository(
         val calls = dao.getCallHistoryForFriend(probeDeviceId)
         val callsArray = JSONArray()
         calls.forEach { call ->
-            // Invert direction so the recovering peer sees their own INCOMING/OUTGOING history
             val peerDirection = if (call.direction == CallDirection.OUTGOING.name) {
                 CallDirection.INCOMING.name
             } else {
@@ -196,11 +267,6 @@ class PulseCallRepository(
         }.toString()
     }
 
-    /**
-     * Ingests a peer-sent recovery payload after reinstall, restoring the friend entry and
-     * merging all shared call records idempotently by callId.
-     * Returns the number of call records restored.
-     */
     suspend fun ingestRecoveryBundle(
         bundleJson: String,
         hostAddress: String? = null,
@@ -250,4 +316,10 @@ class PulseCallRepository(
     suspend fun setNoiseSuppressionEnabled(enabled: Boolean) = settingsStore.setNoiseSuppressionEnabled(enabled)
     suspend fun setThemeMode(mode: ThemeMode) = settingsStore.setThemeMode(mode)
     suspend fun setVideoQualityPreset(preset: VideoQualityPreset) = settingsStore.setVideoQualityPreset(preset)
+    suspend fun setCameraResolution(option: ResolutionOption) = settingsStore.setCameraResolution(option)
+    suspend fun setCameraFps(option: FpsOption) = settingsStore.setCameraFps(option)
+    suspend fun setScreenShareResolution(option: ResolutionOption) = settingsStore.setScreenShareResolution(option)
+    suspend fun setScreenShareFps(option: FpsOption) = settingsStore.setScreenShareFps(option)
+    suspend fun setAdaptiveBitrateEnabled(enabled: Boolean) = settingsStore.setAdaptiveBitrateEnabled(enabled)
+    suspend fun setSaveChatMediaToGallery(enabled: Boolean) = settingsStore.setSaveChatMediaToGallery(enabled)
 }

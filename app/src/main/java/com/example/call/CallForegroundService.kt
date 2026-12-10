@@ -24,6 +24,7 @@ class CallForegroundService : Service() {
         private const val EXTRA_MUTED = "extra_muted"
         private const val EXTRA_SPEAKER = "extra_speaker"
         private const val EXTRA_CONNECTED_AT = "extra_connected_at"
+        private const val EXTRA_MEDIA_PROJECTION = "extra_media_projection"
 
         fun startOrUpdate(
             context: Context,
@@ -32,7 +33,8 @@ class CallForegroundService : Service() {
             statusLabel: String,
             isMuted: Boolean,
             isSpeakerOn: Boolean,
-            connectedAtMillis: Long?
+            connectedAtMillis: Long?,
+            includeMediaProjection: Boolean = false
         ) {
             val intent = Intent(context, CallForegroundService::class.java).apply {
                 putExtra(EXTRA_PEER_NAME, peerUsername)
@@ -41,6 +43,7 @@ class CallForegroundService : Service() {
                 putExtra(EXTRA_MUTED, isMuted)
                 putExtra(EXTRA_SPEAKER, isSpeakerOn)
                 putExtra(EXTRA_CONNECTED_AT, connectedAtMillis ?: -1L)
+                putExtra(EXTRA_MEDIA_PROJECTION, includeMediaProjection)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -79,6 +82,7 @@ class CallForegroundService : Service() {
         val isMuted = intent?.getBooleanExtra(EXTRA_MUTED, false) ?: false
         val isSpeakerOn = intent?.getBooleanExtra(EXTRA_SPEAKER, false) ?: false
         val connectedAt = intent?.getLongExtra(EXTRA_CONNECTED_AT, -1L)?.takeIf { it > 0L }
+        val includeProjection = intent?.getBooleanExtra(EXTRA_MEDIA_PROJECTION, false) ?: false
 
         val notification = CallNotificationManager.buildOngoingCallNotification(
             context = this,
@@ -105,6 +109,9 @@ class CallForegroundService : Service() {
                 if (hasCam && callType == CallType.VIDEO) {
                     serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                 }
+                if (includeProjection) {
+                    serviceTypes = serviceTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
                 if (serviceTypes != 0) {
                     startForeground(CallNotificationManager.NOTIFICATION_ID_ONGOING, notification, serviceTypes)
                 } else {
@@ -119,6 +126,12 @@ class CallForegroundService : Service() {
                     )
                     stopSelf()
                 }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && includeProjection) {
+                startForeground(
+                    CallNotificationManager.NOTIFICATION_ID_ONGOING,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
             } else {
                 startForeground(CallNotificationManager.NOTIFICATION_ID_ONGOING, notification)
             }
