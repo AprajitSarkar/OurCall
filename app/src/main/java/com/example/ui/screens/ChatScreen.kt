@@ -35,18 +35,24 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
@@ -172,7 +178,7 @@ private data class PendingMediaDraft(
     val durationSeconds: Long = 0L
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     friend: FriendEntity,
@@ -772,7 +778,16 @@ fun ChatScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isLandscape = maxWidth > maxHeight
+        val horizontalSafeInsets = WindowInsets.displayCutout
+            .only(WindowInsetsSides.Horizontal)
+            .union(WindowInsets.navigationBarsIgnoringVisibility.only(WindowInsetsSides.Horizontal))
+        val composerBottomInsets = WindowInsets.navigationBars
+            .union(WindowInsets.navigationBarsIgnoringVisibility)
+            .union(WindowInsets.ime)
+            .only(WindowInsetsSides.Bottom)
+
         OurCallWallpaperCanvas(modifier = Modifier.fillMaxSize())
 
         val density = androidx.compose.ui.platform.LocalDensity.current
@@ -783,108 +798,258 @@ fun ChatScreen(
             }
         }
 
-        Scaffold(
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            topBar = {
-                Column(modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainer)) {
+        val hasWaitingPending = remember(messages) {
+            messages.any { it.isOutgoing && it.deliveryStatus == ChatDeliveryStatus.WAITING_FOR_ONLINE.name }
+        }
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Bar (compact in landscape so messages & keyboard keep ample space)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .windowInsetsPadding(horizontalSafeInsets)
+            ) {
+                if (!isLandscape) {
                     CustomAppStatusRow()
-                    if (inSelectionMode) {
-                        TopAppBar(
-                            windowInsets = WindowInsets(0, 0, 0, 0),
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant
-                            ),
-                            navigationIcon = {
-                                IconButton(onClick = { selectedMessageIds = emptySet() }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Cancel selection")
+                }
+                if (inSelectionMode) {
+                    TopAppBar(
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                        navigationIcon = {
+                            IconButton(onClick = { selectedMessageIds = emptySet() }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Cancel selection")
+                            }
+                        },
+                        title = {
+                            Text(
+                                text = "${selectedMessageIds.size} selected",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = {
+                                    val allIds = messages.map { it.messageId }.toSet()
+                                    selectedMessageIds = if (selectedMessageIds.size == allIds.size) emptySet() else allIds
                                 }
-                            },
-                            title = {
-                                Text(
-                                    text = "${selectedMessageIds.size} selected",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                            ) {
+                                Icon(Icons.Filled.SelectAll, contentDescription = "Select all messages")
+                            }
+                            IconButton(onClick = { showDeleteConfirm = true }) {
+                                Icon(
+                                    Icons.Filled.DeleteOutline,
+                                    contentDescription = "Delete selected messages",
+                                    tint = MaterialTheme.colorScheme.error
                                 )
-                            },
-                            actions = {
-                                IconButton(
-                                    onClick = {
-                                        val allIds = messages.map { it.messageId }.toSet()
-                                        selectedMessageIds = if (selectedMessageIds.size == allIds.size) emptySet() else allIds
-                                    }
-                                ) {
-                                    Icon(Icons.Filled.SelectAll, contentDescription = "Select all messages")
-                                }
-                                IconButton(onClick = { showDeleteConfirm = true }) {
-                                    Icon(
-                                        Icons.Filled.DeleteOutline,
-                                        contentDescription = "Delete selected messages",
-                                        tint = MaterialTheme.colorScheme.error
+                            }
+                        }
+                    )
+                } else {
+                    TopAppBar(
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer
+                        ),
+                        navigationIcon = {
+                            IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                            }
+                        },
+                        title = {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showSharedProfileSheet = true },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                OurCallAvatar(username = friend.username, isOnline = isOnline, size = if (isLandscape) 32.dp else 38.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = friend.username,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = when {
+                                            isPeerTyping -> "typing…"
+                                            isOnline -> "Online"
+                                            else -> "Last seen ${timeFmt.format(Date(friend.lastSeenAt))}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isPeerTyping || isOnline) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
-                        )
-                    } else {
-                        TopAppBar(
-                            windowInsets = WindowInsets(0, 0, 0, 0),
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer
-                            ),
-                            navigationIcon = {
-                                IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                                }
-                            },
-                            title = {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { showSharedProfileSheet = true },
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    OurCallAvatar(username = friend.username, isOnline = isOnline, size = 38.dp)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = friend.username,
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = when {
-                                                isPeerTyping -> "typing…"
-                                                isOnline -> "Online"
-                                                else -> "Last seen ${timeFmt.format(Date(friend.lastSeenAt))}"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (isPeerTyping || isOnline) OnlinePulseGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            },
-                            actions = {
-                                IconButton(onClick = onVideoCall) {
-                                    Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
-                                }
-                                IconButton(onClick = onVoiceCall) {
-                                    Icon(Icons.Filled.Call, contentDescription = "Voice call", tint = MaterialTheme.colorScheme.primary)
-                                }
+                        },
+                        actions = {
+                            IconButton(onClick = onVideoCall) {
+                                Icon(Icons.Filled.Videocam, contentDescription = "Video call", tint = MaterialTheme.colorScheme.primary)
                             }
+                            IconButton(onClick = onVoiceCall) {
+                                Icon(Icons.Filled.Call, contentDescription = "Voice call", tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = !isOnline && hasWaitingPending) {
+                Surface(
+                    color = Color(0xFF451A03).copy(alpha = 0.92f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(horizontalSafeInsets)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Schedule,
+                            contentDescription = null,
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Waiting for ${friend.username} to come online — pending items will upload automatically",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFDE68A),
+                            maxLines = 2
                         )
                     }
                 }
-            },
-            bottomBar = {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+            }
+
+            // Messages List (automatically resizes cleanly above composer, 3-button nav bar, gesture pill & IME)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(horizontalSafeInsets),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(messages, key = { it.messageId }) { msg ->
+                    val isSelected = msg.messageId in selectedMessageIds
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+                                else Color.Transparent
+                            )
+                            .combinedClickable(
+                                onClick = {
+                                    if (inSelectionMode) {
+                                        selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
+                                    }
+                                },
+                                onLongClick = {
+                                    selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
+                                }
+                            )
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (inSelectionMode) {
+                                Icon(
+                                    imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                    contentDescription = null,
+                                    tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(end = 6.dp)
+                                )
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (msg.messageType == ChatMessageType.CALL_LOG.name) {
+                                    InlineCallLogPill(msg = msg, timeFmt = timeFmt)
+                                } else {
+                                    ChatBubbleItem(
+                                        msg = msg,
+                                        peerUsername = friend.username,
+                                        progress = transferProgress[msg.messageId],
+                                        isPlayingAudio = playingMessageId == msg.messageId,
+                                        audioProgress = if (playingMessageId == msg.messageId) audioProgressFraction else 0f,
+                                        timeFmt = timeFmt,
+                                        onOpenMedia = {
+                                            if (inSelectionMode) {
+                                                selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
+                                            } else if (msg.isViewOnce && msg.isViewed) {
+                                                onShowMessage("This file is expired")
+                                            } else if (msg.isViewOnce && !msg.isOutgoing && (msg.messageType == ChatMessageType.FILE.name || msg.messageType == ChatMessageType.AUDIO.name)) {
+                                                pendingOneClickFileMessage = msg
+                                            } else if (msg.messageType == ChatMessageType.FILE.name) {
+                                                val opened = ChatMediaStorage.openWithSupportedApp(
+                                                    context = context,
+                                                    filePath = msg.mediaPath,
+                                                    mimeType = msg.mediaMime
+                                                )
+                                                if (!opened) viewingMessage = msg
+                                            } else {
+                                                viewingMessage = msg
+                                            }
+                                        },
+                                        onOpenExternalFile = {
+                                            if (msg.isViewOnce && msg.isViewed) {
+                                                onShowMessage("This file is expired")
+                                            } else if (msg.isViewOnce && !msg.isOutgoing) {
+                                                pendingOneClickFileMessage = msg
+                                            } else {
+                                                val opened = ChatMediaStorage.openWithSupportedApp(
+                                                    context = context,
+                                                    filePath = msg.mediaPath,
+                                                    mimeType = msg.mediaMime
+                                                )
+                                                if (!opened) onShowMessage("No installed app can open this file")
+                                            }
+                                        },
+                                        onToggleAudio = {
+                                            if (msg.isViewOnce && msg.isViewed) {
+                                                onShowMessage("This file is expired")
+                                            } else if (msg.isViewOnce && !msg.isOutgoing) {
+                                                pendingOneClickFileMessage = msg
+                                            } else {
+                                                toggleAudioPlayback(msg)
+                                            }
+                                        },
+                                        onSeekAudio = { frac -> seekAudioPlayback(msg.messageId, frac) },
+                                        onCancelTransfer = { onCancelTransfer(msg.messageId) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isPeerTyping) {
+                    item(key = "typing_dots") {
+                        BouncingTypingBubble()
+                    }
+                }
+            }
+
+            // Bottom Composer Bar: ALWAYS respects 3-button nav bar, gesture nav bar, soft keyboard & landscape cutouts
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(horizontalSafeInsets)
+                        .windowInsetsPadding(composerBottomInsets)
+                ) {
                     if (isRecordingVoice) {
                         Row(
                             modifier = Modifier
@@ -968,7 +1133,6 @@ fun ChatScreen(
                                                 .testTag("chat_message_input")
                                         )
                                     }
-                                    // Unified In-App Camera button (Photo & Video capture -> Preview)
                                     IconButton(
                                         onClick = { showInAppCamera = true },
                                         modifier = Modifier
@@ -1003,7 +1167,6 @@ fun ChatScreen(
                                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.onPrimary)
                                 }
                             } else {
-                                // Dual-mode Mic: Tap for hands-free recording OR Hold & Release for Push-to-Talk!
                                 Box(
                                     modifier = Modifier
                                         .size(48.dp)
@@ -1041,153 +1204,6 @@ fun ChatScreen(
                                     Icon(Icons.Filled.Mic, contentDescription = "Tap or hold to record voice note", tint = MaterialTheme.colorScheme.onPrimary)
                                 }
                             }
-                        }
-                    }
-                    }
-                }
-            }
-        ) { innerPadding ->
-            val hasWaitingPending = remember(messages) {
-                messages.any { it.isOutgoing && it.deliveryStatus == ChatDeliveryStatus.WAITING_FOR_ONLINE.name }
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                AnimatedVisibility(visible = !isOnline && hasWaitingPending) {
-                    Surface(
-                        color = Color(0xFF451A03).copy(alpha = 0.92f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Schedule,
-                                contentDescription = null,
-                                tint = Color(0xFFF59E0B),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "Waiting for ${friend.username} to come online — pending items will upload automatically",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFFFDE68A),
-                                maxLines = 2
-                            )
-                        }
-                    }
-                }
-
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(messages, key = { it.messageId }) { msg ->
-                        val isSelected = msg.messageId in selectedMessageIds
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
-                                    else Color.Transparent
-                                )
-                                .combinedClickable(
-                                    onClick = {
-                                        if (inSelectionMode) {
-                                            selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
-                                        }
-                                    },
-                                    onLongClick = {
-                                        selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
-                                    }
-                                )
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (inSelectionMode) {
-                                    Icon(
-                                        imageVector = if (isSelected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-                                        contentDescription = null,
-                                        tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(end = 6.dp)
-                                    )
-                                }
-                                Box(modifier = Modifier.weight(1f)) {
-                                    if (msg.messageType == ChatMessageType.CALL_LOG.name) {
-                                        InlineCallLogPill(msg = msg, timeFmt = timeFmt)
-                                    } else {
-                                        ChatBubbleItem(
-                                            msg = msg,
-                                            peerUsername = friend.username,
-                                            progress = transferProgress[msg.messageId],
-                                            isPlayingAudio = playingMessageId == msg.messageId,
-                                            audioProgress = if (playingMessageId == msg.messageId) audioProgressFraction else 0f,
-                                            timeFmt = timeFmt,
-                                            onOpenMedia = {
-                                                if (inSelectionMode) {
-                                                    selectedMessageIds = if (isSelected) selectedMessageIds - msg.messageId else selectedMessageIds + msg.messageId
-                                                } else if (msg.isViewOnce && msg.isViewed) {
-                                                    onShowMessage("This file is expired")
-                                                } else if (msg.isViewOnce && !msg.isOutgoing && (msg.messageType == ChatMessageType.FILE.name || msg.messageType == ChatMessageType.AUDIO.name)) {
-                                                    pendingOneClickFileMessage = msg
-                                                } else if (msg.messageType == ChatMessageType.FILE.name) {
-                                                    val opened = ChatMediaStorage.openWithSupportedApp(
-                                                        context = context,
-                                                        filePath = msg.mediaPath,
-                                                        mimeType = msg.mediaMime
-                                                    )
-                                                    if (!opened) viewingMessage = msg
-                                                } else {
-                                                    viewingMessage = msg
-                                                }
-                                            },
-                                            onOpenExternalFile = {
-                                                if (msg.isViewOnce && msg.isViewed) {
-                                                    onShowMessage("This file is expired")
-                                                } else if (msg.isViewOnce && !msg.isOutgoing) {
-                                                    pendingOneClickFileMessage = msg
-                                                } else {
-                                                    val opened = ChatMediaStorage.openWithSupportedApp(
-                                                        context = context,
-                                                        filePath = msg.mediaPath,
-                                                        mimeType = msg.mediaMime
-                                                    )
-                                                    if (!opened) onShowMessage("No installed app can open this file")
-                                                }
-                                            },
-                                            onToggleAudio = {
-                                                if (msg.isViewOnce && msg.isViewed) {
-                                                    onShowMessage("This file is expired")
-                                                } else if (msg.isViewOnce && !msg.isOutgoing) {
-                                                    pendingOneClickFileMessage = msg
-                                                } else {
-                                                    toggleAudioPlayback(msg)
-                                                }
-                                            },
-                                            onSeekAudio = { frac -> seekAudioPlayback(msg.messageId, frac) },
-                                            onCancelTransfer = { onCancelTransfer(msg.messageId) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (isPeerTyping) {
-                        item(key = "typing_dots") {
-                            BouncingTypingBubble()
                         }
                     }
                 }

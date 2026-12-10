@@ -142,8 +142,12 @@ fun ActiveCallScreen(
     callState: ActiveCallUiState,
     eglBase: EglBase,
     isInPipMode: Boolean,
-    onAttachLocalSink: (VideoSink?) -> Unit,
-    onAttachRemoteSink: (VideoSink?) -> Unit,
+    onAddLocalCameraSink: (VideoSink) -> Unit,
+    onRemoveLocalCameraSink: (VideoSink) -> Unit,
+    onAddRemoteCameraSink: (VideoSink) -> Unit,
+    onRemoveRemoteCameraSink: (VideoSink) -> Unit,
+    onAddRemoteScreenSink: (VideoSink) -> Unit,
+    onRemoveRemoteScreenSink: (VideoSink) -> Unit,
     onAcceptIncoming: () -> Unit,
     onDeclineIncoming: () -> Unit,
     onToggleMute: () -> Unit,
@@ -152,7 +156,8 @@ fun ActiveCallScreen(
     onSelectAudioEndpoint: (Int) -> Unit,
     onRequestScreenShare: () -> Unit,
     onStopScreenShare: () -> Unit,
-    onUpdateQuality: (ResolutionOption, FpsOption) -> Unit,
+    onUpdateCameraQuality: (ResolutionOption, FpsOption) -> Unit,
+    onUpdateScreenShareQuality: (ResolutionOption, FpsOption) -> Unit,
     onRemoteFlipCamera: () -> Unit,
     onRemoteToggleCameraPower: () -> Unit,
     onTogglePrivacyShield: () -> Unit,
@@ -169,19 +174,22 @@ fun ActiveCallScreen(
 ) {
     BackHandler(enabled = !isInPipMode) { onMinimize() }
 
-    // Strict System PiP mode: render ONLY the peer's face/video with zero HUD or buttons
+    // Strict System PiP mode: ALWAYS render ONLY the remote peer's face/camera (never black, even while screen-sharing!)
     if (isInPipMode) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(CallBackdropTop)
         ) {
-            if (callState.hasRemoteVideo) {
-                key(callState.callId) {
+            if (callState.hasRemoteVideo && callState.peerTelemetry.isCameraEnabled) {
+                key("${callState.callId}_system_pip_remote_face") {
                     WebRtcSurfaceView(
                         eglBase = eglBase,
                         mirror = false,
-                        onSinkReady = onAttachRemoteSink,
+                        isOverlay = false,
+                        scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+                        onAttachSink = onAddRemoteCameraSink,
+                        onDetachSink = onRemoveRemoteCameraSink,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -320,7 +328,8 @@ fun ActiveCallScreen(
         InCallMoreOptionsSheet(
             callState = callState,
             onDismiss = { showMoreSheet = false },
-            onUpdateQuality = onUpdateQuality,
+            onUpdateCameraQuality = onUpdateCameraQuality,
+            onUpdateScreenShareQuality = onUpdateScreenShareQuality,
             onSwitchLocalCamera = onSwitchCamera,
             onToggleLocalVideo = onToggleVideo,
             onRemoteFlipCamera = onRemoteFlipCamera,
@@ -405,9 +414,14 @@ fun ActiveCallScreen(
         val containerWidthPx = with(density) { maxWidth.toPx() }
         val containerHeightPx = with(density) { maxHeight.toPx() }
 
-        // 1. Primary Video / Screen Share Banner / Atmospheric Peer Center
+        val isRemoteScreenSharing = (callState.peerTelemetry.isScreenSharing || callState.hasRemoteScreenVideo) &&
+            !callState.isLocalScreenSharing
+
+        // 1. Primary Full-Screen Surface:
+        //    - If I am sharing my screen: show sharing banner (other user's face is in the floating preview!)
+        //    - If PEER is sharing their screen: show PEER's shared screen full-screen (fit without cropping!)
+        //    - Otherwise during video call: show PEER's camera face full-screen
         if (callState.isLocalScreenSharing) {
-            // While locally screen-sharing, show live screen-sharing status center; peer's face moves to floating corner PiP!
             AtmosphericPeerCenter(
                 username = "Sharing Your Screen",
                 subtitle = buildString {
@@ -416,12 +430,56 @@ fun ActiveCallScreen(
                 },
                 isPulsing = true
             )
+        } else if (isRemoteScreenSharing && callState.hasRemoteScreenVideo) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                key("${callState.callId}_remote_screen_full") {
+                    WebRtcSurfaceView(
+                        eglBase = eglBase,
+                        mirror = false,
+                        isOverlay = false,
+                        scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FIT,
+                        onAttachSink = onAddRemoteScreenSink,
+                        onDetachSink = onRemoveRemoteScreenSink,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = hudVisible,
+                enter = fadeIn(tween(220)),
+                exit = fadeOut(tween(240)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(170.dp)
+                            .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.62f), Color.Transparent)))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(200.dp)
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))))
+                    )
+                }
+            }
         } else if (isVideoActive && callState.hasRemoteVideo) {
-            key(callState.callId) {
+            key("${callState.callId}_remote_camera_full") {
                 WebRtcSurfaceView(
                     eglBase = eglBase,
                     mirror = false,
-                    onSinkReady = onAttachRemoteSink,
+                    isOverlay = false,
+                    scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+                    onAttachSink = onAddRemoteCameraSink,
+                    onDetachSink = onRemoveRemoteCameraSink,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -470,27 +528,51 @@ fun ActiveCallScreen(
             )
         }
 
-        // 2. Floating Draggable Corner PiP:
-        //    - When locally screen-sharing: strict face replacement showing REMOTE peer's face!
-        //    - Otherwise during video call: local camera preview
-        if (callState.isLocalScreenSharing && callState.hasRemoteVideo) {
-            key("${callState.callId}_remote_pip") {
-                DraggablePipPreview(
-                    containerWidthPx = containerWidthPx,
-                    containerHeightPx = containerHeightPx,
-                    eglBase = eglBase,
-                    mirror = false,
-                    onAttachSink = onAttachRemoteSink
-                )
+        // 2. Floating Draggable Small Preview Window:
+        //    - When I am sharing my screen: ALWAYS show the OTHER user's face (remote camera)!
+        //    - When THEY are sharing their screen: STOP showing my face and show THEIR face (remote camera)!
+        //    - Normal video call (neither sharing screen): show my local camera preview.
+        if (callState.isLocalScreenSharing) {
+            if (callState.hasRemoteVideo) {
+                key("${callState.callId}_local_share_peer_face_pip") {
+                    DraggablePipPreview(
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        eglBase = eglBase,
+                        mirror = false,
+                        fallbackUsername = callState.peerUsername,
+                        showVideo = callState.peerTelemetry.isCameraEnabled,
+                        onAttachSink = onAddRemoteCameraSink,
+                        onDetachSink = onRemoveRemoteCameraSink
+                    )
+                }
             }
-        } else if (isVideoActive && callState.isVideoEnabled && !callState.isLocalScreenSharing) {
-            key("${callState.callId}_local_pip") {
+        } else if (isRemoteScreenSharing) {
+            if (callState.hasRemoteVideo && callState.hasRemoteScreenVideo) {
+                key("${callState.callId}_remote_share_peer_face_pip") {
+                    DraggablePipPreview(
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        eglBase = eglBase,
+                        mirror = false,
+                        fallbackUsername = callState.peerUsername,
+                        showVideo = callState.peerTelemetry.isCameraEnabled,
+                        onAttachSink = onAddRemoteCameraSink,
+                        onDetachSink = onRemoveRemoteCameraSink
+                    )
+                }
+            }
+        } else if (isVideoActive && callState.isVideoEnabled) {
+            key("${callState.callId}_local_camera_pip") {
                 DraggablePipPreview(
                     containerWidthPx = containerWidthPx,
                     containerHeightPx = containerHeightPx,
                     eglBase = eglBase,
                     mirror = callState.isFrontCamera,
-                    onAttachSink = onAttachLocalSink
+                    fallbackUsername = "You",
+                    showVideo = true,
+                    onAttachSink = onAddLocalCameraSink,
+                    onDetachSink = onRemoveLocalCameraSink
                 )
             }
         }
@@ -831,18 +913,22 @@ private fun DraggablePipPreview(
     containerHeightPx: Float,
     eglBase: EglBase,
     mirror: Boolean,
-    onAttachSink: (VideoSink?) -> Unit
+    fallbackUsername: String,
+    showVideo: Boolean,
+    onAttachSink: (VideoSink) -> Unit,
+    onDetachSink: (VideoSink) -> Unit
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val isLandscape = containerWidthPx > containerHeightPx
 
-    val pipWidthDp = 112.dp
-    val pipHeightDp = 160.dp
+    val pipWidthDp = if (isLandscape) 144.dp else 112.dp
+    val pipHeightDp = if (isLandscape) 94.dp else 160.dp
     val pipWidthPx = with(density) { pipWidthDp.toPx() }
     val pipHeightPx = with(density) { pipHeightDp.toPx() }
-    val horizontalMarginPx = with(density) { 16.dp.toPx() }
-    val topMarginPx = with(density) { 116.dp.toPx() }
-    val bottomMarginPx = with(density) { 132.dp.toPx() }
+    val horizontalMarginPx = with(density) { (if (isLandscape) 24.dp else 16.dp).toPx() }
+    val topMarginPx = with(density) { (if (isLandscape) 64.dp else 116.dp).toPx() }
+    val bottomMarginPx = with(density) { (if (isLandscape) 90.dp else 132.dp).toPx() }
 
     val minX = horizontalMarginPx
     val maxX = (containerWidthPx - pipWidthPx - horizontalMarginPx).coerceAtLeast(minX)
@@ -868,6 +954,7 @@ private fun DraggablePipPreview(
 
     Surface(
         shape = RoundedCornerShape(20.dp),
+        color = CallBackdropTop,
         shadowElevation = 14.dp,
         modifier = Modifier
             .offset { IntOffset(offsetX.value.roundToInt(), offsetY.value.roundToInt()) }
@@ -898,13 +985,21 @@ private fun DraggablePipPreview(
             }
             .testTag("local_pip_preview")
     ) {
-        WebRtcSurfaceView(
-            eglBase = eglBase,
-            mirror = mirror,
-            isOverlay = true,
-            onSinkReady = onAttachSink,
-            modifier = Modifier.fillMaxSize()
-        )
+        if (showVideo) {
+            WebRtcSurfaceView(
+                eglBase = eglBase,
+                mirror = mirror,
+                isOverlay = true,
+                scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+                onAttachSink = onAttachSink,
+                onDetachSink = onDetachSink,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                OurCallAvatar(username = fallbackUsername, isOnline = false, size = 54.dp)
+            }
+        }
     }
 }
 
@@ -1112,15 +1207,19 @@ private fun WebRtcSurfaceView(
     eglBase: EglBase,
     mirror: Boolean,
     isOverlay: Boolean = false,
-    onSinkReady: (VideoSink?) -> Unit,
+    scalingType: RendererCommon.ScalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+    onAttachSink: (VideoSink) -> Unit,
+    onDetachSink: (VideoSink) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
 
     DisposableEffect(eglBase) {
         onDispose {
-            onSinkReady(null)
-            try { rendererRef?.release() } catch (_: Exception) {}
+            rendererRef?.let { renderer ->
+                onDetachSink(renderer)
+                try { renderer.release() } catch (_: Exception) {}
+            }
             rendererRef = null
         }
     }
@@ -1129,15 +1228,18 @@ private fun WebRtcSurfaceView(
         factory = { ctx ->
             SurfaceViewRenderer(ctx).apply {
                 init(eglBase.eglBaseContext, null)
-                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setScalingType(scalingType)
                 setEnableHardwareScaler(true)
                 setMirror(mirror)
                 if (isOverlay) setZOrderMediaOverlay(true)
                 rendererRef = this
-                onSinkReady(this)
+                onAttachSink(this)
             }
         },
-        update = { view -> view.setMirror(mirror) },
+        update = { view ->
+            view.setMirror(mirror)
+            view.setScalingType(scalingType)
+        },
         modifier = modifier
     )
 }

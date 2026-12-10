@@ -69,6 +69,8 @@ import com.example.ui.PulseCallViewModel
 import com.example.ui.components.DynamicIslandCallOverlay
 import com.example.ui.components.DynamicIslandMode
 import com.example.ui.components.HighRefreshRateHelper
+import com.example.ui.components.ModernFloatingToastHost
+import com.example.ui.components.ToastNotification
 import com.example.ui.screens.ActiveCallScreen
 import com.example.ui.screens.AppUpdateScreen
 import com.example.ui.screens.ChatScreen
@@ -80,6 +82,8 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.PulseCallTheme
 import com.example.update.GitHubUpdateManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 const val ROUTE_SPLASH = "splash"
@@ -163,6 +167,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         maxRefreshRateHz = HighRefreshRateHelper.enableMaxRefreshRate(this)
         hideSystemStatusBar()
+        (application as? PulseCallApp)?.updateManager?.checkIfStale()
     }
 
     override fun onUserLeaveHint() {
@@ -234,6 +239,27 @@ private fun OurCallRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
+    // Instant-replace modern floating toast (never queues backlogs across clicks or after calls)
+    var activeToast by remember { mutableStateOf<ToastNotification?>(null) }
+    var toastDismissJob by remember { mutableStateOf<Job?>(null) }
+    fun showModernToast(message: String) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        toastDismissJob?.cancel()
+        val notification = ToastNotification(message = clean)
+        activeToast = notification
+        toastDismissJob = scope.launch {
+            delay(2200L)
+            if (activeToast?.id == notification.id) {
+                activeToast = null
+            }
+        }
+    }
+    fun clearModernToast() {
+        toastDismissJob?.cancel()
+        activeToast = null
+    }
+
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val friends by viewModel.friends.collectAsStateWithLifecycle()
     val callHistory by viewModel.callHistory.collectAsStateWithLifecycle()
@@ -279,7 +305,7 @@ private fun OurCallRoot(
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             viewModel.callCoordinator.startScreenShare(result.data!!)
         } else {
-            scope.launch { snackbarHostState.showSnackbar("Screen sharing permission denied") }
+            showModernToast("Screen sharing permission denied")
         }
     }
 
@@ -300,11 +326,15 @@ private fun OurCallRoot(
             CallPhase.IDLE -> {
                 isCallInDynamicIsland = false
                 isIslandExpandedControls = false
+                if (previousPhase != CallPhase.IDLE) {
+                    clearModernToast()
+                }
             }
             CallPhase.ENDED -> {
                 // Keep full screen visible briefly so remote reject / busy banner is clearly read
                 isCallInDynamicIsland = false
                 isIslandExpandedControls = false
+                clearModernToast()
             }
             CallPhase.INCOMING_RINGING -> {
                 if (previousPhase == CallPhase.IDLE) {
@@ -349,9 +379,7 @@ private fun OurCallRoot(
         if (micGranted) {
             pendingCallAction?.invoke()
         } else {
-            scope.launch {
-                snackbarHostState.showSnackbar("Microphone permission is needed to place encrypted calls.")
-            }
+            showModernToast("Microphone permission is needed to place encrypted calls.")
         }
         pendingCallAction = null
     }
@@ -378,7 +406,7 @@ private fun OurCallRoot(
 
     LaunchedEffect(Unit) {
         viewModel.snackbarMessages.collect { message ->
-            snackbarHostState.showSnackbar(message)
+            showModernToast(message)
         }
     }
 
@@ -548,7 +576,7 @@ private fun OurCallRoot(
                     onDismissScannedOffer = viewModel::dismissPendingInviteOffer,
                     onResetInvite = viewModel::resetInviteSession,
                     onDeleteCallRecords = viewModel::deleteCallRecords,
-                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+                    onShowMessage = { msg -> showModernToast(msg) }
                 )
             }
 
@@ -607,7 +635,7 @@ private fun OurCallRoot(
                         onConsumeOneClickFile = viewModel::consumeOneClickFile,
                         onDeleteMessages = viewModel::deleteChatMessages,
                         onOpenThemeSettings = { navController.navigate(ROUTE_SETTINGS) },
-                        onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+                        onShowMessage = { msg -> showModernToast(msg) }
                     )
                 } else {
                     LaunchedEffect(peerId) { navController.popBackStack() }
@@ -634,7 +662,7 @@ private fun OurCallRoot(
                             viewModel.leaveRoom()
                             navController.popBackStack()
                         },
-                        onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+                        onShowMessage = { msg -> showModernToast(msg) }
                     )
                 } else {
                     LaunchedEffect(Unit) { navController.popBackStack() }
@@ -675,7 +703,7 @@ private fun OurCallRoot(
             composable(ROUTE_DIAGNOSTICS) {
                 DiagnosticsLogsScreen(
                     onBack = { navController.popBackStack() },
-                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+                    onShowMessage = { msg -> showModernToast(msg) }
                 )
             }
         }
@@ -693,8 +721,12 @@ private fun OurCallRoot(
                 callState = renderedCall,
                 eglBase = viewModel.callCoordinator.eglBase,
                 isInPipMode = isInPipMode,
-                onAttachLocalSink = viewModel.callCoordinator::attachLocalVideoSink,
-                onAttachRemoteSink = viewModel.callCoordinator::attachRemoteVideoSink,
+                onAddLocalCameraSink = viewModel.callCoordinator::addLocalCameraSink,
+                onRemoveLocalCameraSink = viewModel.callCoordinator::removeLocalCameraSink,
+                onAddRemoteCameraSink = viewModel.callCoordinator::addRemoteCameraSink,
+                onRemoveRemoteCameraSink = viewModel.callCoordinator::removeRemoteCameraSink,
+                onAddRemoteScreenSink = viewModel.callCoordinator::addRemoteScreenSink,
+                onRemoveRemoteScreenSink = viewModel.callCoordinator::removeRemoteScreenSink,
                 onAcceptIncoming = {
                     runWithCallPermissions(needsCamera = renderedCall.callType == CallType.VIDEO) {
                         viewModel.callCoordinator.acceptIncomingLanCall()
@@ -707,7 +739,8 @@ private fun OurCallRoot(
                 onSelectAudioEndpoint = viewModel.callCoordinator::selectAudioEndpoint,
                 onRequestScreenShare = { requestScreenShareConsent() },
                 onStopScreenShare = viewModel.callCoordinator::stopScreenShare,
-                onUpdateQuality = viewModel.callCoordinator::updateLiveQuality,
+                onUpdateCameraQuality = viewModel.callCoordinator::updateCameraQuality,
+                onUpdateScreenShareQuality = viewModel.callCoordinator::updateScreenShareQuality,
                 onRemoteFlipCamera = viewModel.callCoordinator::sendRemoteFlipCamera,
                 onRemoteToggleCameraPower = viewModel.callCoordinator::sendRemoteToggleCameraPower,
                 onTogglePrivacyShield = viewModel.callCoordinator::togglePrivacyShield,
@@ -824,6 +857,14 @@ private fun OurCallRoot(
                         Text("Not Now")
                     }
                 }
+            )
+        }
+        // Modern Dark Glassmorphic Floating Toast Overlay (rendered above all screens including ActiveCallScreen)
+        if (!isInPipMode) {
+            ModernFloatingToastHost(
+                toast = activeToast,
+                onDismiss = { clearModernToast() },
+                modifier = Modifier.align(Alignment.TopCenter)
             )
         }
     }

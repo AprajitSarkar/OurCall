@@ -176,54 +176,77 @@ object CameraCapabilityHelper {
         val dm = context.resources.displayMetrics
         val nativeW = dm.widthPixels.coerceAtLeast(720)
         val nativeH = dm.heightPixels.coerceAtLeast(1280)
+        val nativeShort = minOf(nativeW, nativeH)
         val isPortrait = nativeH >= nativeW
-        val targetLong = when (resolution) {
-            ResolutionOption.AUTO -> 1920
-            ResolutionOption.P480 -> 854
-            ResolutionOption.P720 -> 1280
-            ResolutionOption.P1080 -> 1920
-            ResolutionOption.P1440 -> 2560
-            ResolutionOption.UHD_4K -> 3840
-            ResolutionOption.DEVICE_MAX -> maxOf(nativeW, nativeH).coerceAtMost(3840)
+
+        // Video resolution standards (480p, 720p, 1080p, 1440p, 4K) define the SHORT edge,
+        // NOT the long edge — clamping long edge to 1920 on a 20:9 phone wrongly produced 864p!
+        val targetShort = when (resolution) {
+            ResolutionOption.AUTO -> nativeShort.coerceAtMost(1080)
+            ResolutionOption.P480 -> 480
+            ResolutionOption.P720 -> 720
+            ResolutionOption.P1080 -> 1080
+            ResolutionOption.P1440 -> 1440
+            ResolutionOption.UHD_4K -> 2160
+            ResolutionOption.DEVICE_MAX -> nativeShort.coerceAtMost(2160)
         }
-        val scale = (targetLong.toFloat() / maxOf(nativeW, nativeH).toFloat()).coerceAtMost(1f)
-        val w = ((nativeW * scale).toInt() / 2) * 2
-        val h = ((nativeH * scale).toInt() / 2) * 2
-        val finalW = w.coerceAtLeast(if (isPortrait) 480 else 640)
-        val finalH = h.coerceAtLeast(if (isPortrait) 640 else 480)
+
+        // Allow exact target scaling; cap long edge at 3840 to stay within hardware H.264/HEVC encoder bounds
+        val rawScale = targetShort.toFloat() / nativeShort.toFloat()
+        val maxScaleForLongEdge = 3840f / maxOf(nativeW, nativeH).toFloat()
+        val scale = rawScale.coerceAtMost(maxScaleForLongEdge)
+
+        // Align to 16-pixel macroblocks so hardware encoders never crop or rescale
+        val alignedW = (((nativeW * scale).toInt() + 8) / 16) * 16
+        val alignedH = (((nativeH * scale).toInt() + 8) / 16) * 16
+        val finalW = alignedW.coerceAtLeast(if (isPortrait) 480 else 640)
+        val finalH = alignedH.coerceAtLeast(if (isPortrait) 640 else 480)
         val fps = fpsOption.fps.coerceIn(30, 120)
+        val shortEdge = minOf(finalW, finalH)
+
         return CameraCaptureProfile(
             width = finalW,
             height = finalH,
             fps = fps,
-            maxBitrateBps = bitrateFor(maxOf(finalW, finalH), fps),
-            label = "Screen ${labelFor(maxOf(finalW, finalH), minOf(finalW, finalH))} • ${fps}fps"
+            maxBitrateBps = bitrateForShortEdge(shortEdge, fps),
+            label = "Screen ${shortEdge}p • ${fps}fps"
         )
     }
 
     private fun bitrateFor(longEdge: Int, fps: Int): Int {
+        val approxShort = when {
+            longEdge >= 3840 -> 2160
+            longEdge >= 2560 -> 1440
+            longEdge >= 1920 -> 1080
+            longEdge >= 1280 -> 720
+            else -> 480
+        }
+        return bitrateForShortEdge(approxShort, fps)
+    }
+
+    private fun bitrateForShortEdge(shortEdge: Int, fps: Int): Int {
         val fpsMultiplier = when {
-            fps >= 120 -> 1.5
-            fps >= 60 -> 1.25
+            fps >= 120 -> 1.65
+            fps >= 60 -> 1.35
             else -> 1.0
         }
         val base = when {
-            longEdge >= 3840 -> 14_000_000
-            longEdge >= 2560 -> 9_000_000
-            longEdge >= 1920 -> 5_500_000
-            longEdge >= 1280 -> 3_000_000
-            else -> 1_600_000
+            shortEdge >= 2160 -> 16_000_000
+            shortEdge >= 1440 -> 11_000_000
+            shortEdge >= 1080 -> 7_500_000
+            shortEdge >= 720 -> 4_000_000
+            else -> 2_000_000
         }
         return (base * fpsMultiplier).toInt()
     }
 
     private fun labelFor(w: Int, h: Int): String {
-        val longEdge = maxOf(w, h)
+        val shortEdge = minOf(w, h)
         return when {
-            longEdge >= 3840 -> "4K"
-            longEdge >= 2560 -> "1440p"
-            longEdge >= 1920 -> "1080p"
-            longEdge >= 1280 -> "720p"
+            shortEdge >= 2160 -> "4K"
+            shortEdge >= 1440 -> "1440p"
+            shortEdge >= 1080 -> "1080p"
+            shortEdge >= 720 -> "720p"
             else -> "480p"
         }
     }

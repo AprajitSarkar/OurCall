@@ -6,10 +6,11 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,10 +19,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
@@ -52,9 +55,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 
 /**
- * Signal / WhatsApp-inspired ultra-minimal onboarding:
- * zero cluttered cards or stock graphics—just crisp typography, a clean pill username field,
- * and a subtle end-to-end encryption assurance.
+ * Signal / WhatsApp-inspired ultra-minimal onboarding, adaptive across Portrait and Landscape:
+ * zero cluttered cards—clean 2-column side-by-side layout in landscape and scrollable vertical stack in portrait.
  */
 @Composable
 fun OnboardingScreen(
@@ -67,163 +69,237 @@ fun OnboardingScreen(
 
     LaunchedEffect(Unit) { entered = true }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .displayCutoutPadding()
             .systemBarsPadding()
             .imePadding(),
         contentAlignment = Alignment.Center
     ) {
+        val isLandscape = maxWidth > maxHeight
+        val scrollState = rememberScrollState()
+
         AnimatedVisibility(
             visible = entered,
             enter = fadeIn() + slideInVertically(initialOffsetY = { it / 16 })
         ) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 460.dp)
-                    .fillMaxSize()
-                    .padding(horizontal = 28.dp, vertical = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Spacer(modifier = Modifier.weight(0.9f))
-
-                Image(
-                    painter = painterResource(id = R.drawable.ic_pulsecall_emblem),
-                    contentDescription = stringResource(R.string.app_name),
+            if (isLandscape) {
+                Row(
                     modifier = Modifier
-                        .size(72.dp)
-                        .clip(CircleShape)
-                )
-
-                Spacer(modifier = Modifier.height(28.dp))
-
-                Text(
-                    text = stringResource(R.string.onboarding_title),
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.5).sp
-                    ),
-                    color = MaterialTheme.colorScheme.onBackground,
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = stringResource(R.string.onboarding_subtitle),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-
-                Spacer(modifier = Modifier.height(36.dp))
-
-                TextField(
-                    value = username,
-                    onValueChange = { next ->
-                        username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
-                        showError = false
-                    },
-                    placeholder = {
-                        Text(
-                            text = stringResource(R.string.username_placeholder),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        .widthIn(max = 820.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 32.dp, vertical = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(36.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_pulsecall_emblem),
+                            contentDescription = stringResource(R.string.app_name),
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(CircleShape)
                         )
-                    },
-                    prefix = {
+                        Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = "@",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary
+                            text = stringResource(R.string.onboarding_title),
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.4).sp
+                            ),
+                            color = MaterialTheme.colorScheme.onBackground,
+                            textAlign = TextAlign.Center
                         )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        errorIndicatorColor = Color.Transparent,
-                        cursorColor = MaterialTheme.colorScheme.primary
-                    ),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = stringResource(R.string.onboarding_subtitle),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OnboardingUsernameForm(
+                            username = username,
+                            showError = showError,
+                            onUsernameChange = { next ->
+                                username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
+                                showError = false
+                            },
+                            onSubmit = {
+                                if (isValidUsername(username)) {
+                                    onContinue(username)
+                                } else {
+                                    showError = true
+                                }
+                            }
+                        )
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 28.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_pulsecall_emblem),
+                        contentDescription = stringResource(R.string.app_name),
+                        modifier = Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                    )
+
+                    Spacer(modifier = Modifier.height(24.dp))
+
+                    Text(
+                        text = stringResource(R.string.onboarding_title),
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.5).sp
+                        ),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = stringResource(R.string.onboarding_subtitle),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(32.dp))
+
+                    OnboardingUsernameForm(
+                        username = username,
+                        showError = showError,
+                        onUsernameChange = { next ->
+                            username = next.filter { it.isLetterOrDigit() || it == '_' }.take(24)
+                            showError = false
+                        },
+                        onSubmit = {
                             if (isValidUsername(username)) {
                                 onContinue(username)
                             } else {
                                 showError = true
                             }
                         }
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("username_input")
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = if (showError) {
-                        stringResource(R.string.error_username_invalid)
-                    } else {
-                        "Reinstalling on this device? Enter your previous username to recover friends & calls automatically."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (showError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                )
-
-                Spacer(modifier = Modifier.weight(1.3f))
-
-                Button(
-                    onClick = {
-                        if (isValidUsername(username)) {
-                            onContinue(username)
-                        } else {
-                            showError = true
-                        }
-                    },
-                    enabled = username.length >= 3,
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp)
-                        .testTag("continue_button")
-                ) {
-                    Text(
-                        text = stringResource(R.string.username_continue),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        text = "End-to-end encrypted • Zero servers • On-device keys",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun OnboardingUsernameForm(
+    username: String,
+    showError: Boolean,
+    onUsernameChange: (String) -> Unit,
+    onSubmit: () -> Unit
+) {
+    TextField(
+        value = username,
+        onValueChange = onUsernameChange,
+        placeholder = {
+            Text(
+                text = stringResource(R.string.username_placeholder),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        prefix = {
+            Text(
+                text = "@",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(16.dp),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+            errorIndicatorColor = Color.Transparent,
+            cursorColor = MaterialTheme.colorScheme.primary
+        ),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onSubmit() }),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("username_input")
+    )
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    Text(
+        text = if (showError) {
+            stringResource(R.string.error_username_invalid)
+        } else {
+            "Reinstalling on this device? Enter your previous username to recover friends & calls automatically."
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = if (showError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.padding(horizontal = 8.dp)
+    )
+
+    Spacer(modifier = Modifier.height(24.dp))
+
+    Button(
+        onClick = onSubmit,
+        enabled = username.length >= 3,
+        shape = RoundedCornerShape(50),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .testTag("continue_button")
+    ) {
+        Text(
+            text = stringResource(R.string.username_continue),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Lock,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(13.dp)
+        )
+        Text(
+            text = "End-to-end encrypted • On-device keys",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

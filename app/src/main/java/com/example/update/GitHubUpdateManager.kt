@@ -80,7 +80,8 @@ class GitHubUpdateManager(
         const val EXTRA_OPEN_UPDATE = "ourcall_open_update_screen"
         private const val CHANNEL_UPDATES = "ourcall_app_updates"
         private const val NOTIFICATION_ID_UPDATE = 4901
-        private const val BACKGROUND_POLL_INTERVAL_MS = 15L * 60L * 1000L // 15 minutes
+        private const val BACKGROUND_POLL_INTERVAL_MS = 5L * 60L * 1000L // 5 minutes
+        private const val RESUME_CHECK_MIN_GAP_MS = 60_000L // 60 seconds
         private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
         private val BUILD_NUMBER_REGEX = Regex("build:(\\d+)", RegexOption.IGNORE_CASE)
         private val VERSION_CODE_REGEX = Regex("versionCode:(\\d+)", RegexOption.IGNORE_CASE)
@@ -122,13 +123,35 @@ class GitHubUpdateManager(
         ensureNotificationChannel()
         monitorJob = scope.launch {
             // Brief startup delay so UI settles smoothly on launch
-            delay(3500L)
+            delay(2500L)
             while (isActive) {
                 val settings = repository.settingsFlow.first()
-                if (settings.autoCheckUpdates && isValidRepoSlug(settings.githubRepoSlug)) {
+                val effectiveSlug = normalizeRepoSlug(
+                    settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                )
+                if (settings.autoCheckUpdates && isValidRepoSlug(effectiveSlug)) {
                     checkForUpdatesInternal(manual = false)
                 }
                 delay(BACKGROUND_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    /**
+     * Triggered from MainActivity.onResume() so newly published GitHub releases are detected
+     * promptly when the user opens or returns to OurCall (throttled to once per 60 seconds).
+     */
+    fun checkIfStale() {
+        val current = _state.value
+        if (current.isChecking) return
+        if (System.currentTimeMillis() - current.lastCheckedMillis < RESUME_CHECK_MIN_GAP_MS) return
+        scope.launch {
+            val settings = repository.settingsFlow.first()
+            val effectiveSlug = normalizeRepoSlug(
+                settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            )
+            if (settings.autoCheckUpdates && isValidRepoSlug(effectiveSlug)) {
+                checkForUpdatesInternal(manual = false)
             }
         }
     }
@@ -226,7 +249,9 @@ class GitHubUpdateManager(
 
     private suspend fun checkForUpdatesInternal(manual: Boolean): String {
         val settings = repository.settingsFlow.first()
-        val slug = normalizeRepoSlug(settings.githubRepoSlug)
+        val slug = normalizeRepoSlug(
+            settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+        )
         if (!REPO_SLUG_REGEX.matches(slug)) {
             val msg = "Link your GitHub repo (owner/repo) in Settings to check for updates."
             if (manual) {
@@ -297,17 +322,33 @@ class GitHubUpdateManager(
     }
 
     private fun fetchLatestRelease(repoSlug: String): GitHubReleaseInfo? {
+        val candidates = mutableListOf<GitHubReleaseInfo>()
+
         val latestJson = requestGitHubJson("https://api.github.com/repos/$repoSlug/releases/latest")
-        val releaseObj = if (latestJson != null && latestJson.trimStart().startsWith("{")) {
-            JSONObject(latestJson)
-        } else {
-            val listJson = requestGitHubJson("https://api.github.com/repos/$repoSlug/releases?per_page=1")
-                ?: return null
-            val arr = JSONArray(listJson)
-            if (arr.length() == 0) return null
-            arr.getJSONObject(0)
+        if (latestJson != null && latestJson.trimStart().startsWith("{")) {
+            parseReleaseJson(repoSlug, JSONObject(latestJson))?.let { candidates.add(it) }
         }
 
+        // Also inspect up to 5 recent non-draft releases so pre-releases or out-of-order tags are never missed
+        val listJson = requestGitHubJson("https://api.github.com/repos/$repoSlug/releases?per_page=5")
+        if (listJson != null && listJson.trimStart().startsWith("[")) {
+            val arr = JSONArray(listJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optBoolean("draft", false)) continue
+                parseReleaseJson(repoSlug, obj)?.let { candidates.add(it) }
+            }
+        }
+
+        if (candidates.isNotEmpty()) {
+            return candidates.maxWithOrNull { a, b -> compareReleases(a, b) }
+        }
+
+        // Rate-limit-free fallback: follow github.com/{owner}/{repo}/releases/latest 302 redirect header
+        return fetchLatestReleaseViaRedirect(repoSlug)
+    }
+
+    private fun parseReleaseJson(repoSlug: String, releaseObj: JSONObject): GitHubReleaseInfo? {
         val htmlUrl = releaseObj.optString("html_url", "")
         if (!isVerifiedGitHubUrl(htmlUrl)) return null
 
@@ -356,6 +397,90 @@ class GitHubUpdateManager(
             publishedAtIso = assetUpdatedIso,
             publishedAtMillis = publishedMs
         )
+    }
+
+    /**
+     * Rate-limit-free fallback when api.github.com returns 403/429 (60 req/hr unauthenticated limit).
+     * Inspects the 302 Location redirect from `https://github.com/{owner}/{repo}/releases/latest`,
+     * e.g. `https://github.com/owner/repo/releases/tag/v1.3.0.14`.
+     */
+    private fun fetchLatestReleaseViaRedirect(repoSlug: String): GitHubReleaseInfo? {
+        val conn = (URL("https://github.com/$repoSlug/releases/latest").openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            instanceFollowRedirects = false
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("User-Agent", "OurCall-Android/${BuildConfig.VERSION_NAME}")
+        }
+        return try {
+            val code = conn.responseCode
+            val location = conn.getHeaderField("Location").orEmpty()
+            if (code !in 300..399 || !location.contains("/releases/tag/")) {
+                return null
+            }
+            val tag = location.substringAfter("/releases/tag/").substringBefore("?").substringBefore("#").trim()
+            if (tag.isBlank() || !isVerifiedGitHubUrl(location)) return null
+
+            val parsedVersionName = parseVersionName(tag, "", "")
+            val parsedBuild = parseBuildNumber(tag, "", "")
+            val normalizedVersion = parsedVersionName.ifBlank { tag.removePrefix("v") }
+            val expectedApkUrl = "https://github.com/$repoSlug/releases/download/$tag/OurCall-$tag.apk"
+            val verifiedApkUrl = expectedApkUrl.takeIf { urlExists(it) }
+
+            GitHubReleaseInfo(
+                releaseKey = "${tag}_${normalizedVersion}_0_${parsedBuild}_redirect",
+                repoSlug = repoSlug,
+                title = "OurCall $tag",
+                tagName = tag,
+                versionName = normalizedVersion,
+                versionCode = 0,
+                buildNumber = parsedBuild,
+                releaseNotes = "New OurCall release $tag is available on GitHub Releases.",
+                releasePageUrl = location,
+                apkDownloadUrl = verifiedApkUrl,
+                apkSizeBytes = 0L,
+                publishedAtIso = "",
+                publishedAtMillis = 0L
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun urlExists(urlStr: String): Boolean {
+        if (!isVerifiedGitHubUrl(urlStr)) return false
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+            instanceFollowRedirects = false
+            connectTimeout = 5000
+            readTimeout = 5000
+            setRequestProperty("User-Agent", "OurCall-Android/${BuildConfig.VERSION_NAME}")
+        }
+        return try {
+            conn.responseCode in 200..399
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun compareReleases(a: GitHubReleaseInfo, b: GitHubReleaseInfo): Int {
+        if (a.versionCode > 0 && b.versionCode > 0 && a.versionCode != b.versionCode) {
+            return a.versionCode.compareTo(b.versionCode)
+        }
+        val ta = parseVersionTuple(a.versionName)
+        val tb = parseVersionTuple(b.versionName)
+        if (ta != null && tb != null) {
+            val cmp = compareVersionTuples(ta, tb)
+            if (cmp != 0) return cmp
+        }
+        if (a.buildNumber != b.buildNumber) {
+            return a.buildNumber.compareTo(b.buildNumber)
+        }
+        return a.publishedAtMillis.compareTo(b.publishedAtMillis)
     }
 
     private fun requestGitHubJson(urlStr: String): String? {

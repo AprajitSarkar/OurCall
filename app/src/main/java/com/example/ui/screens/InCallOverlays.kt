@@ -1,12 +1,16 @@
 package com.example.ui.screens
 
 import android.app.Activity
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.net.Uri
+import android.view.Surface as AndroidSurface
+import android.view.TextureView
 import android.view.WindowManager
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -230,7 +234,8 @@ fun TopTransferProgressBar(
 fun InCallMoreOptionsSheet(
     callState: ActiveCallUiState,
     onDismiss: () -> Unit,
-    onUpdateQuality: (ResolutionOption, FpsOption) -> Unit,
+    onUpdateCameraQuality: (ResolutionOption, FpsOption) -> Unit,
+    onUpdateScreenShareQuality: (ResolutionOption, FpsOption) -> Unit,
     onSwitchLocalCamera: () -> Unit,
     onToggleLocalVideo: () -> Unit,
     onRemoteFlipCamera: () -> Unit,
@@ -299,24 +304,36 @@ fun InCallMoreOptionsSheet(
 
             HairlineDivider()
 
-            // Section 1 (Collapsed by default): Video & Screen Quality
+            // Section 1 (Collapsed by default): Camera Video Quality & Screen Share Quality
             CollapsibleCallSection(
-                title = if (callState.isLocalScreenSharing) "Screen Share Quality" else "Video & Stream Quality",
-                subtitle = "${callState.activeResolution.label} • ${callState.activeFps.label}",
+                title = "Camera & Screen Quality",
+                subtitle = "Cam ${callState.cameraResolution.label} ${callState.cameraFps.label} • Screen ${callState.screenShareResolution.label} ${callState.screenShareFps.label}",
                 icon = Icons.Filled.Tune,
                 expanded = qualityExpanded,
                 testTag = "section_video_quality",
                 onToggle = { qualityExpanded = !qualityExpanded }
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Auto adapts to network speed. Selecting a target locks that exact resolution & FPS.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Text(
+                        text = "Camera Video Quality",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnlinePulseGreen
+                    )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         ResolutionOption.entries.forEach { res ->
                             FilterChip(
-                                selected = callState.activeResolution == res,
-                                onClick = { onUpdateQuality(res, callState.activeFps) },
+                                selected = callState.cameraResolution == res,
+                                onClick = { onUpdateCameraQuality(res, callState.cameraFps) },
                                 label = { Text(res.label, maxLines = 1, softWrap = false) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
@@ -331,8 +348,49 @@ fun InCallMoreOptionsSheet(
                     ) {
                         FpsOption.entries.forEach { fps ->
                             FilterChip(
-                                selected = callState.activeFps == fps,
-                                onClick = { onUpdateQuality(callState.activeResolution, fps) },
+                                selected = callState.cameraFps == fps,
+                                onClick = { onUpdateCameraQuality(callState.cameraResolution, fps) },
+                                label = { Text(fps.label, maxLines = 1, softWrap = false) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                )
+                            )
+                        }
+                    }
+
+                    HairlineDivider()
+
+                    Text(
+                        text = "Screen Share Quality",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OnlinePulseGreen
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ResolutionOption.entries.forEach { res ->
+                            FilterChip(
+                                selected = callState.screenShareResolution == res,
+                                onClick = { onUpdateScreenShareQuality(res, callState.screenShareFps) },
+                                label = { Text(res.label, maxLines = 1, softWrap = false) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                )
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FpsOption.entries.forEach { fps ->
+                            FilterChip(
+                                selected = callState.screenShareFps == fps,
+                                onClick = { onUpdateScreenShareQuality(callState.screenShareResolution, fps) },
                                 label = { Text(fps.label, maxLines = 1, softWrap = false) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
@@ -767,7 +825,7 @@ fun InCallPopupOverlay(
         when (media.kind) {
             InCallMediaKind.IMAGE -> {
                 val bitmap = remember(media.filePath) {
-                    BitmapFactory.decodeFile(media.filePath)?.asImageBitmap()
+                    decodeSafeDisplayBitmap(media.filePath, maxDim = 2048)?.asImageBitmap()
                 }
                 if (bitmap != null) {
                     Image(
@@ -784,22 +842,39 @@ fun InCallPopupOverlay(
                                 translationY = offset.y
                             }
                     )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Image,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.5f),
+                            modifier = Modifier.size(56.dp)
+                        )
+                        Text(
+                            text = "Unable to decode ${media.fileName}",
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleSmall,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "Unsupported image format or incomplete file.",
+                            color = Color.White.copy(alpha = 0.68f),
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
             InCallMediaKind.VIDEO -> {
-                AndroidView(
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            setVideoURI(Uri.fromFile(File(media.filePath)))
-                            val controller = MediaController(ctx)
-                            controller.setAnchorView(this)
-                            setMediaController(controller)
-                            start()
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.Center)
+                InCallTextureVideoPlayer(
+                    filePath = media.filePath,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
             InCallMediaKind.AUDIO -> {
@@ -1037,3 +1112,235 @@ fun PendingFileOfferDialog(
         }
     )
 }
+
+/**
+ * Decodes images safely with inSampleSize downsampling and EXIF orientation correction so high-MP
+ * camera photos never trigger OpenGL max-texture-size black screens or OOM crashes.
+ */
+private fun decodeSafeDisplayBitmap(filePath: String, maxDim: Int = 2048): Bitmap? {
+    return try {
+        val file = File(filePath)
+        if (!file.exists() || file.length() <= 0L) return null
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(filePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var inSampleSize = 1
+        while ((bounds.outWidth / inSampleSize) > maxDim || (bounds.outHeight / inSampleSize) > maxDim) {
+            inSampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            this.inSampleSize = inSampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeFile(filePath, decodeOpts) ?: return null
+
+        val orientation = try {
+            ExifInterface(filePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return raw
+        }
+
+        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        if (rotated != raw) {
+            raw.recycle()
+        }
+        rotated
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/**
+ * TextureView-backed video player that composites cleanly ABOVE WebRTC SurfaceViewRenderers
+ * without Z-order black-screen clipping, while preserving the video's native aspect ratio.
+ */
+@Composable
+private fun InCallTextureVideoPlayer(
+    filePath: String,
+    modifier: Modifier = Modifier
+) {
+    val playerHolder = remember(filePath) { arrayOfNulls<MediaPlayer>(1) }
+    val surfaceHolder = remember(filePath) { arrayOfNulls<AndroidSurface>(1) }
+    var isPlaying by remember(filePath) { mutableStateOf(true) }
+    var hasPlaybackError by remember(filePath) { mutableStateOf(false) }
+
+    DisposableEffect(filePath) {
+        onDispose {
+            try {
+                playerHolder[0]?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                playerHolder[0]?.release()
+            } catch (_: Exception) {
+            }
+            playerHolder[0] = null
+            try {
+                surfaceHolder[0]?.release()
+            } catch (_: Exception) {
+            }
+            surfaceHolder[0] = null
+        }
+    }
+
+    Box(
+        modifier = modifier.clickable {
+            val mp = playerHolder[0] ?: return@clickable
+            try {
+                if (mp.isPlaying) {
+                    mp.pause()
+                    isPlaying = false
+                } else {
+                    mp.start()
+                    isPlaying = true
+                }
+            } catch (_: Exception) {
+            }
+        },
+        contentAlignment = Alignment.Center
+    ) {
+        if (hasPlaybackError) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.VideoFile,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.size(48.dp)
+                )
+                Text(
+                    text = "Unable to decode video preview",
+                    color = Color.White.copy(alpha = 0.8f),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        val textureView = this
+                        isOpaque = false
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            private fun applyAspectTransform(view: TextureView, videoW: Int, videoH: Int) {
+                                if (videoW <= 0 || videoH <= 0 || view.width <= 0 || view.height <= 0) return
+                                val viewW = view.width.toFloat()
+                                val viewH = view.height.toFloat()
+                                val videoRatio = videoW.toFloat() / videoH.toFloat()
+                                val viewRatio = viewW / viewH
+                                val scaleX: Float
+                                val scaleY: Float
+                                if (videoRatio > viewRatio) {
+                                    scaleX = 1f
+                                    scaleY = viewRatio / videoRatio
+                                } else {
+                                    scaleX = videoRatio / viewRatio
+                                    scaleY = 1f
+                                }
+                                val m = Matrix()
+                                m.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+                                view.setTransform(m)
+                            }
+
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                val androidSurface = AndroidSurface(st)
+                                surfaceHolder[0] = androidSurface
+                                try {
+                                    val mp = MediaPlayer().apply {
+                                        setDataSource(filePath)
+                                        setSurface(androidSurface)
+                                        isLooping = true
+                                        setOnVideoSizeChangedListener { _, vw, vh ->
+                                            applyAspectTransform(textureView, vw, vh)
+                                        }
+                                        setOnPreparedListener { ready ->
+                                            applyAspectTransform(textureView, ready.videoWidth, ready.videoHeight)
+                                            ready.start()
+                                            isPlaying = true
+                                        }
+                                        setOnErrorListener { _, _, _ ->
+                                            hasPlaybackError = true
+                                            true
+                                        }
+                                        prepareAsync()
+                                    }
+                                    playerHolder[0] = mp
+                                } catch (_: Exception) {
+                                    hasPlaybackError = true
+                                }
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                                val mp = playerHolder[0] ?: return
+                                try {
+                                    applyAspectTransform(textureView, mp.videoWidth, mp.videoHeight)
+                                } catch (_: Exception) {
+                                }
+                            }
+
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                try {
+                                    playerHolder[0]?.stop()
+                                    playerHolder[0]?.release()
+                                } catch (_: Exception) {
+                                }
+                                playerHolder[0] = null
+                                try {
+                                    surfaceHolder[0]?.release()
+                                } catch (_: Exception) {
+                                }
+                                surfaceHolder[0] = null
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            if (!isPlaying) {
+                Surface(
+                    color = Color(0x99000000),
+                    shape = CircleShape
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Resume video",
+                        tint = Color.White,
+                        modifier = Modifier
+                            .padding(14.dp)
+                            .size(34.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+

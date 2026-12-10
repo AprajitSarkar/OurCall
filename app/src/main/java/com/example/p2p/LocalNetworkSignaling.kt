@@ -66,12 +66,15 @@ class LocalNetworkSignaling(
     private val repository: PulseCallRepository
 ) {
     companion object {
+        const val RELAY_HOST = "relay"
         private const val TAG = "LocalNetSignaling"
         private const val SERVICE_TYPE = "_pulsecall._tcp."
         private const val UDP_DISCOVERY_PORT = 45991
         private const val SOCKET_TIMEOUT_MS = 6000
+        private const val LAN_CONNECT_TIMEOUT_MS = 1800
         private const val MEDIA_CHUNK_BYTES = 48 * 1024
-        private const val PEER_STALE_TIMEOUT_MS = 22_000L
+        private const val RELAY_MEDIA_CHUNK_BYTES = 2048
+        private const val PEER_STALE_TIMEOUT_MS = 32_000L
 
         private val PRIVATE_ENCRYPTED_TYPES = setOf(
             SignalType.CALL_OFFER,
@@ -152,6 +155,12 @@ class LocalNetworkSignaling(
 
     private val cancelledTransfers = ConcurrentHashMap.newKeySet<String>()
     private val activeSyncPeers = ConcurrentHashMap.newKeySet<String>()
+    private val seenEnvelopeSignatures = ConcurrentHashMap<String, Long>()
+    private val internetRelay: InternetSignalingRelay by lazy {
+        InternetSignalingRelay(scope) { rawLine ->
+            processRawEnvelopeLine(rawLine, RELAY_HOST)
+        }
+    }
 
     private data class IncomingMediaBuffer(
         val messageId: String,
@@ -222,6 +231,7 @@ class LocalNetworkSignaling(
     fun stop() {
         isRunning = false
         _isLocalActive.value = false
+        internetRelay.stopAll()
         unregisterNsd()
         stopNsdDiscovery()
         udpListenerJob?.cancel()
@@ -268,6 +278,7 @@ class LocalNetworkSignaling(
             registerNsdService(profile, publicDiscoverable)
             startNsdDiscovery(profile)
             startOfflineUdpDiscovery(profile)
+            internetRelay.startInbox(profile.deviceId)
             pingKnownFriends(profile)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start local signaling", e)
@@ -310,16 +321,54 @@ class LocalNetworkSignaling(
         }
 
         udpBroadcastJob = scope.launch {
+            var tick = 0
             while (isRunning) {
                 try {
                     val latestProfile = repository.getProfileOnce() ?: myProfile
                     val settings = repository.settingsFlow.first()
                     sendSingleUdpBeacon(latestProfile, settings.publicDiscoverable)
 
-                    // Prune stale LAN peers that haven't been heard from in 22s
+                    // Every 5th tick (~12.5s), send lightweight HELLO heartbeat over Internet Relay
+                    // to saved friends not currently seen on LAN so cross-network peers stay Online
+                    if (tick % 5 == 0) {
+                        val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                        val savedFriends = repository.getFriendsOnce()
+                        val livePeers = _discoveredPeers.value
+                        savedFriends.forEach { friend ->
+                            val live = livePeers[friend.friendDeviceId]
+                            val onLan = live != null && live.hostAddress != RELAY_HOST
+                            if (!onLan) {
+                                scope.launch {
+                                    sendSignedEnvelope(
+                                        host = RELAY_HOST,
+                                        port = 0,
+                                        type = SignalType.HELLO,
+                                        profile = latestProfile,
+                                        extra = JSONObject().apply {
+                                            put("listenPort", localPort)
+                                            put("publicDiscoverable", settings.publicDiscoverable)
+                                            put("pairCode", _myPairCode.value)
+                                            put("appVersion", BuildConfig.VERSION_NAME)
+                                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                                            put("githubRepo", repoSlug)
+                                        },
+                                        targetDeviceId = friend.friendDeviceId
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    tick++
+
+                    // Prune stale peers that haven't been heard from in 32s
                     val now = System.currentTimeMillis()
                     _discoveredPeers.update { current ->
                         current.filterValues { now - it.lastSeenAt <= PEER_STALE_TIMEOUT_MS }
+                    }
+
+                    // Prune seen envelope deduplication cache
+                    if (seenEnvelopeSignatures.size > 400) {
+                        seenEnvelopeSignatures.entries.removeIf { now - it.value > 120_000L }
                     }
 
                     // Auto-sync any pending offline messages/media/missed-calls to peers currently online
@@ -638,27 +687,42 @@ class LocalNetworkSignaling(
                 _toastEvents.tryEmit("That is your own device QR code.")
                 return@launch
             }
+            val liveMatch = _discoveredPeers.value[payload.deviceId]
+            val targetHost = liveMatch?.hostAddress?.takeIf { it.isNotBlank() } ?: payload.hostAddress
+            val targetPort = liveMatch?.port?.takeIf { it > 0 } ?: payload.port
+
             repository.upsertFriend(
                 friendDeviceId = payload.deviceId,
                 username = payload.username,
                 peerPublicKeyBase64 = payload.publicKeyBase64,
-                hostAddress = payload.hostAddress,
-                port = payload.port,
+                hostAddress = targetHost,
+                port = targetPort,
                 pairingSource = "Scanned by you"
             )
-            if (payload.hostAddress.isNotBlank() && payload.port > 0) {
-                sendSignedEnvelope(
-                    host = payload.hostAddress,
-                    port = payload.port,
-                    type = SignalType.PAIR_HANDSHAKE,
-                    profile = profile,
-                    extra = JSONObject().apply {
-                        put("listenPort", localPort)
-                        put("targetCode", payload.pairCode)
-                    }
-                )
+
+            val settings = repository.settingsFlow.first()
+            val repoSlug = settings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+            // Send via BOTH direct LAN TCP (if same network) AND E2EE Internet Relay (for Emulator/different networks)
+            val delivered = sendSignedEnvelope(
+                host = targetHost,
+                port = targetPort,
+                type = SignalType.PAIR_HANDSHAKE,
+                profile = profile,
+                extra = JSONObject().apply {
+                    put("listenPort", localPort)
+                    put("targetCode", payload.pairCode)
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                    put("githubRepo", repoSlug)
+                },
+                targetDeviceId = payload.deviceId,
+                preferRelayAlso = true
+            )
+            if (delivered) {
+                _toastEvents.tryEmit("Paired mutually with ${payload.username}!")
+            } else {
+                _toastEvents.tryEmit("Added ${payload.username} locally — waiting for them to come online")
             }
-            _toastEvents.tryEmit("Paired with ${payload.username} (E2EE Verified)!")
         }
     }
 
@@ -695,6 +759,7 @@ class LocalNetworkSignaling(
                 participants = listOf(me),
                 roomQrUri = qrUri
             )
+            internetRelay.subscribeRoom(code)
             _toastEvents.tryEmit("Room $code created — share code or tap QR to enlarge")
         }
     }
@@ -732,6 +797,11 @@ class LocalNetworkSignaling(
                 participants = listOf(me),
                 roomQrUri = qrUri
             )
+            internetRelay.subscribeRoom(clean)
+            val joinExtra = JSONObject().apply {
+                put("roomCode", clean)
+                put("listenPort", localPort)
+            }
             val targets = collectReachableEndpoints()
             targets.forEach { (host, targetPort) ->
                 sendSignedEnvelope(
@@ -739,12 +809,10 @@ class LocalNetworkSignaling(
                     port = targetPort,
                     type = SignalType.ROOM_JOIN,
                     profile = profile,
-                    extra = JSONObject().apply {
-                        put("roomCode", clean)
-                        put("listenPort", localPort)
-                    }
+                    extra = joinExtra
                 )
             }
+            publishRoomEnvelope(clean, SignalType.ROOM_JOIN, profile, joinExtra)
             _toastEvents.tryEmit("Joined Room $clean — discovering live participants…")
         }
     }
@@ -795,17 +863,22 @@ class LocalNetworkSignaling(
                 participants = listOfNotNull(me, hostParticipant),
                 roomQrUri = qrUri
             )
-            if (payload.hostAddress.isNotBlank() && payload.hostPort > 0 && payload.hostDeviceId != profile.deviceId) {
+            internetRelay.subscribeRoom(payload.roomCode)
+            if (payload.hostDeviceId != profile.deviceId) {
+                val joinExtra = JSONObject().apply {
+                    put("roomCode", payload.roomCode)
+                    put("listenPort", localPort)
+                }
                 sendSignedEnvelope(
                     host = payload.hostAddress,
                     port = payload.hostPort,
                     type = SignalType.ROOM_JOIN,
                     profile = profile,
-                    extra = JSONObject().apply {
-                        put("roomCode", payload.roomCode)
-                        put("listenPort", localPort)
-                    }
+                    extra = joinExtra,
+                    targetDeviceId = payload.hostDeviceId,
+                    preferRelayAlso = true
                 )
+                publishRoomEnvelope(payload.roomCode, SignalType.ROOM_JOIN, profile, joinExtra)
             }
             _toastEvents.tryEmit("Joined Room ${payload.roomCode} via QR!")
         }
@@ -814,19 +887,23 @@ class LocalNetworkSignaling(
     fun leaveRoom() {
         val current = _activeRoom.value ?: return
         _activeRoom.value = null
+        internetRelay.unsubscribeRoom()
         scope.launch {
             val profile = repository.getProfileOnce() ?: return@launch
+            val leaveExtra = JSONObject().apply { put("roomCode", current.roomCode) }
             current.participants
-                .filter { it.deviceId != profile.deviceId && it.hostAddress.isNotBlank() && it.port > 0 }
+                .filter { it.deviceId != profile.deviceId }
                 .forEach { p ->
                     sendSignedEnvelope(
                         host = p.hostAddress,
                         port = p.port,
                         type = SignalType.ROOM_LEAVE,
                         profile = profile,
-                        extra = JSONObject().apply { put("roomCode", current.roomCode) }
+                        extra = leaveExtra,
+                        targetDeviceId = p.deviceId
                     )
                 }
+            publishRoomEnvelope(current.roomCode, SignalType.ROOM_LEAVE, profile, leaveExtra)
         }
     }
 
@@ -849,9 +926,14 @@ class LocalNetworkSignaling(
         val friend = repository.getFriendByDeviceId(peerDeviceId)
         val live = _discoveredPeers.value[peerDeviceId]
         val pubKey = friend?.publicKeyBase64?.takeIf { it.isNotBlank() } ?: live?.publicKeyBase64.orEmpty()
-        if (live != null && live.port > 0) return Triple(live.hostAddress, live.port, pubKey)
-        if (friend != null && !friend.lastHostAddress.isNullOrBlank() && friend.lastPort > 0) {
+        if (live != null && (live.port > 0 || live.hostAddress == RELAY_HOST)) {
+            return Triple(live.hostAddress, live.port, pubKey)
+        }
+        if (friend != null && !friend.lastHostAddress.isNullOrBlank() && (friend.lastPort > 0 || friend.lastHostAddress == RELAY_HOST)) {
             return Triple(friend.lastHostAddress, friend.lastPort, pubKey)
+        }
+        if (friend != null) {
+            return Triple(RELAY_HOST, 0, pubKey)
         }
         return null
     }
@@ -985,10 +1067,12 @@ class LocalNetworkSignaling(
             return false
         }
 
+        val isRelayRoute = target.first == RELAY_HOST || target.second <= 0
+        val chunkSize = if (isRelayRoute) RELAY_MEDIA_CHUNK_BYTES else MEDIA_CHUNK_BYTES
         val totalBytes = file.length().coerceAtLeast(1L)
         cancelledTransfers.remove(msgId)
         repository.updateChatDeliveryStatus(msgId, ChatDeliveryStatus.SENDING)
-        val totalChunks = ((totalBytes + MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES).toInt().coerceAtLeast(1)
+        val totalChunks = ((totalBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
         _transferProgress.update { it + (msgId to 0.02f) }
 
         val startOk = sendPrivateOrSigned(
@@ -1023,7 +1107,7 @@ class LocalNetworkSignaling(
         var aborted = false
         var userCancelled = false
         FileInputStream(file).use { input ->
-            val buf = ByteArray(MEDIA_CHUNK_BYTES)
+            val buf = ByteArray(chunkSize)
             var chunkIndex = 0
             while (true) {
                 if (cancelledTransfers.contains(msgId)) {
@@ -1417,14 +1501,54 @@ class LocalNetworkSignaling(
                         put("targetId", targetDeviceId)
                         put("ciphertext", ciphertext)
                         put("listenPort", localPort)
-                    }
+                    },
+                    targetDeviceId = targetDeviceId
                 )
             } catch (e: Exception) {
                 AppDiagnosticsLogger.logError("E2EE", "Envelope encryption failed for ${type.name}", e)
                 false
             }
         }
-        return sendSignedEnvelope(host, port, type, profile, extra)
+        return sendSignedEnvelope(
+            host = host,
+            port = port,
+            type = type,
+            profile = profile,
+            extra = extra,
+            targetDeviceId = targetDeviceId
+        )
+    }
+
+    private fun buildSignedEnvelopeJson(
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject
+    ): String {
+        val payloadStr = extra.toString()
+        val canonical = "${type.name}|${profile.deviceId}|${profile.username}|$payloadStr"
+        val signature = CryptoManager.signPayload(profile.privateKeyBase64, canonical)
+        return JSONObject().apply {
+            put("type", type.name)
+            put("deviceId", profile.deviceId)
+            put("username", profile.username)
+            put("publicKey", profile.publicKeyBase64)
+            put("payload", payloadStr)
+            put("signature", signature)
+        }.toString()
+    }
+
+    private fun publishRoomEnvelope(
+        roomCode: String,
+        type: SignalType,
+        profile: LocalProfileEntity,
+        extra: JSONObject
+    ): Boolean {
+        return try {
+            val json = buildSignedEnvelopeJson(type, profile, extra)
+            internetRelay.publishToRoom(roomCode, json)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun sendSignedEnvelope(
@@ -1432,34 +1556,47 @@ class LocalNetworkSignaling(
         port: Int,
         type: SignalType,
         profile: LocalProfileEntity,
-        extra: JSONObject
+        extra: JSONObject,
+        targetDeviceId: String = "",
+        preferRelayAlso: Boolean = false
     ): Boolean {
-        return try {
-            val payloadStr = extra.toString()
-            val canonical = "${type.name}|${profile.deviceId}|${profile.username}|$payloadStr"
-            val signature = CryptoManager.signPayload(profile.privateKeyBase64, canonical)
-            val envelope = JSONObject().apply {
-                put("type", type.name)
-                put("deviceId", profile.deviceId)
-                put("username", profile.username)
-                put("publicKey", profile.publicKeyBase64)
-                put("payload", payloadStr)
-                put("signature", signature)
-            }
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(host, port), SOCKET_TIMEOUT_MS)
-                socket.soTimeout = SOCKET_TIMEOUT_MS
-                OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8).use { writer ->
-                    writer.write(envelope.toString())
-                    writer.write("\n")
-                    writer.flush()
-                }
-            }
-            true
+        val envelopeJson = try {
+            buildSignedEnvelopeJson(type, profile, extra)
         } catch (e: Exception) {
-            Log.d(TAG, "Send ${type.name} to $host:$port failed: ${e.message}")
+            Log.d(TAG, "Build ${type.name} envelope failed: ${e.message}")
+            return false
+        }
+
+        var lanSent = false
+        val canTryLan = host.isNotBlank() && host != RELAY_HOST && host != "127.0.0.1" && port > 0
+        if (canTryLan) {
+            lanSent = try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, port), LAN_CONNECT_TIMEOUT_MS)
+                    socket.soTimeout = SOCKET_TIMEOUT_MS
+                    OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8).use { writer ->
+                        writer.write(envelopeJson)
+                        writer.write("\n")
+                        writer.flush()
+                    }
+                }
+                true
+            } catch (e: Exception) {
+                Log.d(TAG, "LAN send ${type.name} to $host:$port failed: ${e.message}")
+                false
+            }
+        }
+
+        if (lanSent && !preferRelayAlso) {
+            return true
+        }
+
+        val relaySent = if (targetDeviceId.isNotBlank()) {
+            internetRelay.publishToDevice(targetDeviceId, envelopeJson)
+        } else {
             false
         }
+        return lanSent || relaySent
     }
 
     private suspend fun handleIncomingClient(client: Socket) {
@@ -1468,8 +1605,19 @@ class LocalNetworkSignaling(
             val remoteHost = client.inetAddress?.hostAddress ?: return
             val line = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8)).readLine()
                 ?: return
-            client.close()
+            processRawEnvelopeLine(line, remoteHost)
+        } catch (e: Exception) {
+            Log.d(TAG, "Incoming client read error: ${e.message}")
+        } finally {
+            try {
+                client.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
+    private suspend fun processRawEnvelopeLine(line: String, remoteHost: String) {
+        try {
             val obj = JSONObject(line)
             val outerTypeName = obj.getString("type")
             val outerType = SignalType.entries.firstOrNull { it.name == outerTypeName } ?: return
@@ -1484,6 +1632,15 @@ class LocalNetworkSignaling(
                 Log.w(TAG, "Dropped forged/unverified signaling packet from $remoteHost")
                 return
             }
+
+            // Deduplicate packets that arrive via both LAN TCP and Internet Relay
+            val dedupKey = "${outerTypeName}_${senderDeviceId}_${signature.take(36)}"
+            val nowMs = System.currentTimeMillis()
+            val prevSeen = seenEnvelopeSignatures.putIfAbsent(dedupKey, nowMs)
+            if (prevSeen != null && nowMs - prevSeen < 60_000L) {
+                return
+            }
+            seenEnvelopeSignatures[dedupKey] = nowMs
 
             val myProfile = repository.getProfileOnce() ?: return
             if (senderDeviceId == myProfile.deviceId) return
@@ -1530,8 +1687,9 @@ class LocalNetworkSignaling(
                 senderPort = payload.optInt("listenPort", 0)
             }
 
-            if (existingFriend != null && senderPort > 0) {
-                repository.updateFriendEndpoint(senderDeviceId, remoteHost, senderPort)
+            val effectivePort = if (remoteHost == RELAY_HOST) 0 else senderPort
+            if (existingFriend != null && (effectivePort > 0 || (remoteHost == RELAY_HOST && existingFriend.lastHostAddress.isNullOrBlank()))) {
+                repository.updateFriendEndpoint(senderDeviceId, remoteHost, effectivePort)
             }
 
             when (type) {
@@ -1559,10 +1717,10 @@ class LocalNetworkSignaling(
                     }
                     val mySettings = repository.settingsFlow.first()
                     val myRepoSlug = mySettings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
-                    if ((mySettings.publicDiscoverable || existingFriend != null) && senderPort > 0) {
+                    if ((mySettings.publicDiscoverable || existingFriend != null) && (senderPort > 0 || remoteHost == RELAY_HOST)) {
                         sendSignedEnvelope(
                             host = remoteHost,
-                            port = senderPort,
+                            port = effectivePort,
                             type = SignalType.HELLO_ACK,
                             profile = myProfile,
                             extra = JSONObject().apply {
@@ -1572,7 +1730,8 @@ class LocalNetworkSignaling(
                                 put("appVersion", BuildConfig.VERSION_NAME)
                                 put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
                                 put("githubRepo", myRepoSlug)
-                            }
+                            },
+                            targetDeviceId = senderDeviceId
                         )
                     }
                 }
@@ -1600,34 +1759,70 @@ class LocalNetworkSignaling(
                 }
 
                 SignalType.PAIR_HANDSHAKE -> {
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
                     repository.upsertFriend(
                         friendDeviceId = senderDeviceId,
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = senderPort,
+                        port = effectivePort,
                         pairingSource = "Scanned your QR / Code"
                     )
-                    if (senderPort > 0) {
-                        sendSignedEnvelope(
-                            host = remoteHost,
-                            port = senderPort,
-                            type = SignalType.PAIR_HANDSHAKE_ACK,
-                            profile = myProfile,
-                            extra = JSONObject().apply { put("listenPort", localPort) }
-                        )
-                    }
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKey = senderPublicKey,
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true,
+                        appVersion = peerAppVersion,
+                        appVersionCode = peerAppVersionCode,
+                        githubRepoSlug = peerGithubRepo
+                    )
+                    val mySettings = repository.settingsFlow.first()
+                    val myRepoSlug = mySettings.githubRepoSlug.ifBlank { BuildConfig.GITHUB_REPO }
+                    sendSignedEnvelope(
+                        host = remoteHost,
+                        port = effectivePort,
+                        type = SignalType.PAIR_HANDSHAKE_ACK,
+                        profile = myProfile,
+                        extra = JSONObject().apply {
+                            put("listenPort", localPort)
+                            put("appVersion", BuildConfig.VERSION_NAME)
+                            put("appVersionCode", BuildConfig.OURCALL_VERSION_CODE)
+                            put("githubRepo", myRepoSlug)
+                        },
+                        targetDeviceId = senderDeviceId,
+                        preferRelayAlso = true
+                    )
                     _toastEvents.tryEmit("$senderUsername paired with your device!")
                 }
 
                 SignalType.PAIR_HANDSHAKE_ACK -> {
+                    val peerAppVersion = payload.optString("appVersion", "")
+                    val peerAppVersionCode = payload.optInt("appVersionCode", 0)
+                    val peerGithubRepo = payload.optString("githubRepo", "")
                     repository.upsertFriend(
                         friendDeviceId = senderDeviceId,
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = senderPort
+                        port = effectivePort
                     )
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKey = senderPublicKey,
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true,
+                        appVersion = peerAppVersion,
+                        appVersionCode = peerAppVersionCode,
+                        githubRepoSlug = peerGithubRepo
+                    )
+                    _toastEvents.tryEmit("$senderUsername is now connected!")
                 }
 
                 SignalType.FRIEND_REQUEST -> {
@@ -1698,34 +1893,42 @@ class LocalNetworkSignaling(
                         username = senderUsername,
                         peerPublicKeyBase64 = senderPublicKey,
                         hostAddress = remoteHost,
-                        port = senderPort,
+                        port = effectivePort,
                         pairingSource = "Joined Room"
                     )
+                    recordDiscoveredPeer(
+                        deviceId = senderDeviceId,
+                        username = senderUsername,
+                        publicKey = senderPublicKey,
+                        host = remoteHost,
+                        port = effectivePort,
+                        publicDiscoverable = true
+                    )
 
-                    if (senderPort > 0) {
-                        val rosterArr = JSONArray()
-                        updatedList.forEach { p ->
-                            rosterArr.put(
-                                JSONObject().apply {
-                                    put("deviceId", p.deviceId)
-                                    put("username", p.username)
-                                    put("publicKey", p.publicKeyBase64)
-                                    put("host", p.hostAddress)
-                                    put("port", p.port)
-                                }
-                            )
-                        }
-                        sendSignedEnvelope(
-                            host = remoteHost,
-                            port = senderPort,
-                            type = SignalType.ROOM_ROSTER,
-                            profile = myProfile,
-                            extra = JSONObject().apply {
-                                put("roomCode", roomCode)
-                                put("roster", rosterArr)
+                    val rosterArr = JSONArray()
+                    updatedList.forEach { p ->
+                        rosterArr.put(
+                            JSONObject().apply {
+                                put("deviceId", p.deviceId)
+                                put("username", p.username)
+                                put("publicKey", p.publicKeyBase64)
+                                put("host", p.hostAddress)
+                                put("port", p.port)
                             }
                         )
                     }
+                    sendSignedEnvelope(
+                        host = remoteHost,
+                        port = effectivePort,
+                        type = SignalType.ROOM_ROSTER,
+                        profile = myProfile,
+                        extra = JSONObject().apply {
+                            put("roomCode", roomCode)
+                            put("roster", rosterArr)
+                        },
+                        targetDeviceId = senderDeviceId,
+                        preferRelayAlso = true
+                    )
                 }
 
                 SignalType.ROOM_ROSTER -> {
@@ -1980,10 +2183,10 @@ class LocalNetworkSignaling(
                         }
                     }
 
-                    if (senderPort > 0) {
+                    if (senderPort > 0 || remoteHost == RELAY_HOST) {
                         sendPrivateOrSigned(
                             host = remoteHost,
-                            port = senderPort,
+                            port = effectivePort,
                             targetDeviceId = senderDeviceId,
                             targetPublicKey = senderPublicKey,
                             type = SignalType.CHAT_DELIVERED,
@@ -2037,17 +2240,18 @@ class LocalNetworkSignaling(
 
                 SignalType.CALL_OFFER -> {
                     if (existingFriend == null) {
-                        if (senderPort > 0) {
+                        if (senderPort > 0 || remoteHost == RELAY_HOST) {
                             sendSignedEnvelope(
-                                remoteHost,
-                                senderPort,
-                                SignalType.CALL_REJECT,
-                                myProfile,
-                                JSONObject().apply {
+                                host = remoteHost,
+                                port = effectivePort,
+                                type = SignalType.CALL_REJECT,
+                                profile = myProfile,
+                                extra = JSONObject().apply {
                                     put("callId", payload.optString("callId"))
                                     put("reason", "REJECTED")
                                     put("senderUsername", myProfile.username)
-                                }
+                                },
+                                targetDeviceId = senderDeviceId
                             )
                         }
                         return
@@ -2072,7 +2276,7 @@ class LocalNetworkSignaling(
                             callerUsername = existingFriend.username,
                             callerPublicKeyBase64 = senderPublicKey,
                             callerHost = remoteHost,
-                            callerPort = senderPort,
+                            callerPort = effectivePort,
                             offerSdp = sdp,
                             dtlsFingerprint = dtlsFp,
                             isRejoin = isRejoin
@@ -2107,11 +2311,6 @@ class LocalNetworkSignaling(
             }
         } catch (e: Exception) {
             Log.d(TAG, "Failed to process incoming packet: ${e.message}")
-        } finally {
-            try {
-                client.close()
-            } catch (_: Exception) {
-            }
         }
     }
 
@@ -2122,23 +2321,28 @@ class LocalNetworkSignaling(
         host: String,
         port: Int,
         publicDiscoverable: Boolean,
-        pairCode: String,
+        pairCode: String = "",
         appVersion: String = "",
         appVersionCode: Int = 0,
         githubRepoSlug: String = ""
     ) {
-        if (port <= 0) return
+        val isRelay = host == RELAY_HOST
+        if (!isRelay && port <= 0) return
+        val now = System.currentTimeMillis()
         _discoveredPeers.update { current ->
             val prev = current[deviceId]
+            // Prefer keeping a fresh direct LAN IP over a relay route when both are available
+            val keepPrevLan = isRelay && prev != null && prev.hostAddress != RELAY_HOST &&
+                prev.port > 0 && (now - prev.lastSeenAt) < 12_000L
             current + (deviceId to DiscoveredPeer(
                 deviceId = deviceId,
                 username = username,
                 publicKeyBase64 = publicKey,
-                hostAddress = host,
-                port = port,
+                hostAddress = if (keepPrevLan) prev!!.hostAddress else host,
+                port = if (keepPrevLan) prev!!.port else port,
                 publicDiscoverable = publicDiscoverable,
-                pairCode = pairCode,
-                lastSeenAt = System.currentTimeMillis(),
+                pairCode = pairCode.ifBlank { prev?.pairCode.orEmpty() },
+                lastSeenAt = now,
                 appVersion = appVersion.ifBlank { prev?.appVersion.orEmpty() },
                 appVersionCode = if (appVersionCode > 0) appVersionCode else (prev?.appVersionCode ?: 0),
                 githubRepoSlug = githubRepoSlug.ifBlank { prev?.githubRepoSlug.orEmpty() }

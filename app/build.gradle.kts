@@ -17,7 +17,7 @@ android {
     minSdk = 24
     targetSdk = 36
     val appVersionMajor = 1
-    val appVersionMinor = 2
+    val appVersionMinor = 3
     val appVersionPatch = 0
     val ciBuildNumber = (findProperty("OURCALL_BUILD_NUMBER") as? String)?.toIntOrNull() ?: 0
     val ciGithubRepo = (findProperty("OURCALL_GITHUB_REPO") as? String)?.trim().orEmpty()
