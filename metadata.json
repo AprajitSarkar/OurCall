@@ -1,0 +1,6 @@
+{
+  "name": "OurCall",
+  "description": "End-to-end encrypted, zero-server peer-to-peer WebRTC video and audio calling with on-device storage and automatic peer recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
